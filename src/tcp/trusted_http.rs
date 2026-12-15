@@ -2,7 +2,10 @@
 //! The legacy unframed relay must never handle any bytes from these sessions.
 use super::{connect_target, maybe_notify_connect, AppRuntime, BoxedStream, ListenerRule};
 use crate::config::HttpTargetMapping;
-use crate::forwarded::{overwrite_identity, strip_hop_headers, wait_while_upload_active};
+use crate::forwarded::{
+    mapping_proxy_header, overwrite_identity, strip_hop_headers, strip_identity,
+    wait_while_upload_active,
+};
 use crate::http_rewrite::normalize_http_authority;
 use crate::runtime::PerformanceMetrics;
 use anyhow::{ensure, Context, Result};
@@ -13,7 +16,7 @@ use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::sync::Arc;
 use std::{io, net::SocketAddr, pin::Pin, task::Poll, time::Duration};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Notify, OnceCell};
 
 type Reply = Response<UnsyncBoxBody<Bytes, hyper::Error>>;
@@ -137,7 +140,11 @@ async fn forward(
     let headers = request.headers_mut();
     let chunked = headers.contains_key(header::TRANSFER_ENCODING);
     strip_hop_headers(headers);
-    overwrite_identity(headers, peer)?;
+    if mapping.send_proxy_v2 {
+        strip_identity(headers);
+    } else {
+        overwrite_identity(headers, peer)?;
+    }
     // Never multiplex across the trust boundary. Let Hyper re-frame decoded
     // data; do not allow user-supplied identity in a trailing header block.
     headers.insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -166,11 +173,15 @@ async fn forward(
             .get_or_init(|| maybe_notify_connect(runtime, rule, target, peer))
             .await;
         let activity = Arc::new(Notify::new());
-        let io = OriginIo {
+        let mut io = OriginIo {
             activity: activity.clone(),
             socket,
             metrics: runtime.metrics.clone(),
         };
+        if mapping.send_proxy_v2 {
+            let prefix = mapping_proxy_header(peer, addr)?;
+            tokio::time::timeout(runtime.timeouts.connect, io.write_all(&prefix)).await??;
+        }
         let (mut client, connection) =
             hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
         let mut pump = tokio::task::JoinSet::new();
@@ -253,7 +264,6 @@ mod tests {
     use crate::ddos_guard::DdosGuardSettings;
     use crate::tcp::handle_client;
     use http_body_util::Full;
-    use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream};
     use tokio::time::timeout;
 
@@ -341,6 +351,113 @@ httpMappings:
         timeout(Duration::from_secs(2), upstream).await??;
         let metrics = runtime.metrics.snapshot();
         assert!(metrics.tcp.bytes_client_to_target > 10 && metrics.tcp.bytes_target_to_client > 6);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mixed_proxy_v2_and_xff_routes_separate_clients_and_reject_unmapped_requests(
+    ) -> Result<()> {
+        let origin = TcpListener::bind("127.0.0.1:0").await?;
+        let plain = TcpListener::bind("127.0.0.1:0").await?;
+        let fallback = TcpListener::bind("127.0.0.1:0").await?;
+        let proxy = TcpListener::bind("127.0.0.1:0").await?;
+        let rule: ListenerRule = serde_yaml::from_str(&format!(
+            "tcp: 443
+target: {{host: 127.0.0.1, tcp: {catch_all}}}
+httpMappings:
+  - {{hostname: site.example, path: /, sendProxyV2: true, target: {{host: 127.0.0.1, tcp: {v2}}}}}
+  - {{hostname: blog.example, path: /, overwriteXForwardedFor: true, target: {{host: 127.0.0.1, tcp: {xff}}}}}
+  - {{hostname: api.example, path: /v1, overwriteXForwardedFor: true, target: {{host: 127.0.0.1, tcp: {xff}}}}}
+  - {{hostname: api-root.example, path: /, overwriteXForwardedFor: true, target: {{host: 127.0.0.1, tcp: {xff}}}}}
+  - {{path: /, target: {{host: 127.0.0.1, tcp: {catch_all}}}}}
+",
+            v2 = origin.local_addr()?.port(), xff = plain.local_addr()?.port(),
+            catch_all = fallback.local_addr()?.port(),
+        ))?;
+        let rule = Arc::new(rule);
+        let runtime = Arc::new(AppRuntime::new(
+            false,
+            false,
+            vec![],
+            DdosGuardSettings::default(),
+        ));
+        let run = async {
+            for (host, path, source, mode) in [
+                ("site.example", "/api/health", "127.0.0.2", "v2"),
+                ("site.example", "/api/health", "127.0.0.3", "v2"),
+                ("blog.example", "/", "127.0.0.2", "xff"),
+                ("api.example", "/v1", "127.0.0.3", "xff"),
+                ("api.example", "/", "127.0.0.2", "reject"),
+                ("api-root.example", "/", "127.0.0.3", "xff"),
+                ("unknown.example", "/", "127.0.0.3", "reject"),
+            ] {
+                let socket = tokio::net::TcpSocket::new_v4()?;
+                // Linux maps the whole 127/8 to loopback. Other platforms
+                // need not have the aliases configured; still check peer ports.
+                if cfg!(target_os = "linux") {
+                    socket.bind(SocketAddr::new(source.parse()?, 0))?;
+                }
+                let mut client = socket.connect(proxy.local_addr()?).await?;
+                let (stream, peer) = proxy.accept().await?;
+                assert_eq!(peer, client.local_addr()?);
+                let task = tokio::spawn(handle_client(
+                    Box::new(stream),
+                    peer,
+                    rule.clone(),
+                    runtime.clone(),
+                ));
+                let message = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nX-Forwarded-For: 192.0.2.1\r\nForwarded: for=192.0.2.2\r\nX-Real-IP: 192.0.2.3\r\nConnection: close\r\n\r\n");
+                client.write_all(message.as_bytes()).await?;
+                if mode != "reject" {
+                    let endpoint = if mode == "v2" { &origin } else { &plain };
+                    let (mut socket, _) = endpoint.accept().await?;
+                    if mode == "v2" {
+                        let mut prefix = [0; 28];
+                        socket.read_exact(&mut prefix).await?;
+                        let parsed = crate::proxy_protocol::parse_proxy_chain(&prefix)?;
+                        assert_eq!(parsed.headers.len(), 1);
+                        assert_eq!(parsed.headers[0].source_address, peer.ip());
+                        assert_eq!(parsed.headers[0].source_port, peer.port());
+                        assert_eq!(
+                            parsed.headers[0].destination_port,
+                            endpoint.local_addr()?.port()
+                        );
+                    }
+                    let mut raw = Vec::new();
+                    while !raw.ends_with(b"\r\n\r\n") {
+                        raw.push(socket.read_u8().await?);
+                        assert!(raw.len() < 4096);
+                    }
+                    let request = String::from_utf8(raw)?.to_ascii_lowercase();
+                    assert!(request.starts_with(&format!("get {path} http/1.1\r\n")));
+                    assert!(request.contains(&format!("\r\nhost: {host}\r\n")));
+                    assert!(!request.contains("192.0.2."));
+                    if mode == "xff" {
+                        assert!(
+                            request.contains(&format!("\r\nx-forwarded-for: {}\r\n", peer.ip()))
+                        );
+                    } else {
+                        assert!(!request.contains("x-forwarded-for:"));
+                    }
+                    socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}").await?;
+                    socket.shutdown().await?;
+                }
+                let mut reply = String::new();
+                client.read_to_string(&mut reply).await?;
+                if mode == "reject" {
+                    assert!(reply.starts_with("HTTP/1.1 421"), "{reply}");
+                } else {
+                    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+                    assert!(reply.ends_with("{\"ok\":true}"), "{reply}");
+                }
+                task.await??;
+            }
+            assert!(timeout(Duration::from_millis(50), fallback.accept())
+                .await
+                .is_err());
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(8), run).await??;
         Ok(())
     }
 }

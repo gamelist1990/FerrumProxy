@@ -22,15 +22,24 @@ fn endpoint(target: &ProxyTarget) -> Option<SocketAddr> {
 /// legacy DNS alias cannot hit a reserved endpoint after resolution either.
 pub fn validate(config: &ProxyConfig) -> Result<HashSet<SocketAddr>> {
     let mut protected = HashSet::new();
+    let mut binary = HashSet::new();
     for rule in &config.listeners {
-        for m in rule
-            .http_mappings
-            .iter()
-            .filter(|m| m.overwrite_x_forwarded_for)
-        {
+        for m in rule.http_mappings.iter().filter(|m| m.protects_identity()) {
             ensure!(
-                rule.tcp.is_some() && m.hostname.is_some() && !rule.haproxy && rule.uses_raknet_udp(),
-                "overwriteXForwardedFor requires an exact HTTP hostname, TCP, haproxy: false and no NetherNet"
+                !(m.send_proxy_v2 && m.overwrite_x_forwarded_for),
+                "sendProxyV2 and overwriteXForwardedFor are mutually exclusive"
+            );
+            let mode = if m.send_proxy_v2 {
+                "sendProxyV2"
+            } else {
+                "overwriteXForwardedFor"
+            };
+            ensure!(
+                rule.tcp.is_some()
+                    && m.hostname.is_some()
+                    && !rule.haproxy
+                    && rule.uses_raknet_udp(),
+                "{mode} requires an exact HTTP hostname, TCP, haproxy: false and no NetherNet"
             );
             ensure!(
                 !m.origins().is_empty()
@@ -40,19 +49,27 @@ pub fn validate(config: &ProxyConfig) -> Result<HashSet<SocketAddr>> {
                         .filter(|other| { other.hostname == m.hostname && other.path == m.path })
                         .count()
                         == 1,
-                "overwriteXForwardedFor requires an unambiguous route with an explicit origin"
+                "{mode} requires an unambiguous route with an explicit origin"
             );
             for target in m.origins() {
                 let addr = endpoint(target)
-                    .context("overwriteXForwardedFor requires a literal IP and TCP port")?;
+                    .with_context(|| format!("{mode} requires a literal IP and TCP port"))?;
                 ensure!(
-                    target.url_protocol.is_none()
+                    target.original_url.is_none()
+                        && target.url_protocol.is_none()
                         && target.host.parse::<IpAddr>().is_ok()
                         && addr.port() != 0
                         && !addr.ip().is_unspecified()
                         && !addr.ip().is_multicast(),
-                    "overwriteXForwardedFor requires a direct HTTP origin, not a URL or unspecified address"
+                    "{mode} requires a direct HTTP origin, not a URL or unspecified address"
                 );
+                ensure!(
+                    !protected.contains(&addr) || binary.contains(&addr) == m.send_proxy_v2,
+                    "sendProxyV2 and overwriteXForwardedFor cannot use the same endpoint"
+                );
+                if m.send_proxy_v2 {
+                    binary.insert(addr);
+                }
                 protected.insert(addr);
             }
         }
@@ -63,22 +80,20 @@ pub fn validate(config: &ProxyConfig) -> Result<HashSet<SocketAddr>> {
             let raw = rule
                 .http_mappings
                 .iter()
-                .filter(|m| !m.overwrite_x_forwarded_for)
+                .filter(|m| !m.protects_identity())
                 .flat_map(|m| m.origins())
                 .chain(fallback.iter());
             ensure!(
                 !raw.filter_map(endpoint)
                     .any(|addr| protected.contains(&addr)),
-                "an overwriteXForwardedFor endpoint is also reachable through an unprotected route"
+                "a sendProxyV2 or overwriteXForwardedFor endpoint is also reachable through an unprotected route"
             );
         }
     }
     Ok(protected)
 }
 
-/// HeaderMap normalizes header case; remove() deletes every value. Ignore
-/// underscore aliases as well, since some downstream stacks fold them.
-pub fn overwrite_identity(headers: &mut HeaderMap, peer: SocketAddr) -> Result<()> {
+fn transport_source(peer: SocketAddr) -> Result<IpAddr> {
     // A caller must supply the accepted transport address. There is deliberately
     // no header-based fallback when the address is unknown.
     let source = peer.ip().to_canonical();
@@ -89,6 +104,24 @@ pub fn overwrite_identity(headers: &mut HeaderMap, peer: SocketAddr) -> Result<(
             && !matches!(source, IpAddr::V4(ip) if ip.is_broadcast()),
         "missing or invalid transport peer"
     );
+    Ok(source)
+}
+
+/// Only one identity channel is used per protected origin. A binary receiver
+/// must not inherit any conflicting HTTP identity from the original client.
+pub fn mapping_proxy_header(peer: SocketAddr, origin: SocketAddr) -> Result<Vec<u8>> {
+    Ok(crate::proxy_protocol::build_proxy_v2_header(
+        transport_source(peer)?,
+        peer.port(),
+        origin.ip().to_canonical(),
+        origin.port(),
+        false,
+    ))
+}
+
+/// HeaderMap normalizes header case; remove() deletes every value. Ignore
+/// underscore aliases as well, since some downstream stacks fold them.
+pub fn strip_identity(headers: &mut HeaderMap) {
     let names: Vec<_> = headers
         .keys()
         .filter(|key| {
@@ -123,6 +156,11 @@ pub fn overwrite_identity(headers: &mut HeaderMap, peer: SocketAddr) -> Result<(
     for name in names {
         headers.remove(name);
     }
+}
+
+pub fn overwrite_identity(headers: &mut HeaderMap, peer: SocketAddr) -> Result<()> {
+    let source = transport_source(peer)?;
+    strip_identity(headers);
     headers.insert(
         "x-forwarded-for",
         HeaderValue::from_str(&source.to_string())?,
@@ -279,5 +317,84 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    #[test]
+    fn proxy_v2_mapping_is_opt_in_and_protected_across_the_whole_configuration() -> Result<()> {
+        let yaml = "listeners:
+  - tcp: 443
+    haproxy: false
+    targets: [{host: 127.0.0.1, tcp: 9001}]
+    httpMappings:
+      - {hostname: site.example, path: /, sendProxyV2: true, target: {host: 127.0.0.1, tcp: 8891}}
+      - {hostname: blog.example, path: /, overwriteXForwardedFor: true, target: {host: 127.0.0.1, tcp: 8892}}
+      - {hostname: legacy.example, path: /, futureExtension: true, target: {host: 127.0.0.1, tcp: 8893}}
+  - tcp: 9091
+    target: {host: 127.0.0.1, tcp: 8894}
+";
+        let file = std::env::temp_dir().join(format!("ferrum-test-{}.yml", rand::random::<u64>()));
+        let load = |text: &str| -> Result<ProxyConfig> {
+            std::fs::write(&file, text)?;
+            let result = ProxyConfig::load(&file);
+            std::fs::remove_file(&file)?;
+            result
+        };
+        let cfg = load(yaml)?;
+        let routes = &cfg.listeners[0].http_mappings;
+        assert!(routes[0].send_proxy_v2 && !routes[0].overwrite_x_forwarded_for);
+        assert!(routes[1].overwrite_x_forwarded_for && !routes[1].send_proxy_v2);
+        assert!(!routes[2].protects_identity());
+        assert!(cfg.listeners[1].reserved_http_origin("[::ffff:127.0.0.1]:8891".parse()?));
+        let serialized = serde_yaml::to_string(&cfg)?;
+        assert_eq!(serialized.matches("sendProxyV2: true").count(), 1);
+        assert_eq!(serialized.matches("sendProxyV2:").count(), 1);
+        assert!(load(&serialized)?.listeners[0].http_mappings[0].send_proxy_v2);
+        load(
+            &yaml
+                .replace("futureExtension: true", "sendProxyV2: true")
+                .replace("tcp: 8893", "tcp: 8891"),
+        )?;
+        for invalid in [
+            yaml.replace("haproxy: false", "haproxy: true"),
+            yaml.replace(
+                "sendProxyV2: true",
+                "sendProxyV2: true, overwriteXForwardedFor: true",
+            ),
+            yaml.replace("hostname: site.example, ", ""),
+            yaml.replace("tcp: 9001", "tcp: 8891"),
+            yaml.replace("tcp: 8892", "tcp: 8891"),
+            yaml.replace("tcp: 8893", "tcp: 8891"),
+            yaml.replace("tcp: 8894", "tcp: 8891"),
+            yaml.replace("127.0.0.1, tcp: 8894", "'::ffff:127.0.0.1', tcp: 8891"),
+            yaml.replace("hostname: legacy.example", "hostname: SITE.EXAMPLE."),
+            yaml.replace("127.0.0.1, tcp: 8891", "localhost, tcp: 8891"),
+            yaml.replace("127.0.0.1, tcp: 8891", "'http://127.0.0.1:8891'"),
+            yaml.replace("127.0.0.1, tcp: 8891", "'0.0.0.0', tcp: 8891"),
+            yaml.replace("tcp: 8891", "udp: 8891"),
+            yaml.replace("tcp: 8891", "tcp: 0"),
+            yaml.replace("tcp: 443", "tcp: 443\n    bedrockTransport: nethernet"),
+        ] {
+            assert!(load(&invalid).is_err(), "{invalid}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mapping_preface_is_tcp_with_canonical_transport_identity() -> Result<()> {
+        for (peer, expected, size) in [
+            ("[::ffff:192.0.2.4]:32123", "192.0.2.4", 28),
+            ("[2001:db8::1]:32123", "2001:db8::1", 52),
+        ] {
+            let header = mapping_proxy_header(peer.parse()?, "127.0.0.1:8891".parse()?)?;
+            let parsed = crate::proxy_protocol::parse_proxy_chain(&header)?;
+            assert_eq!(header.len(), size);
+            assert_eq!(header[13] & 0x0f, 1);
+            assert_eq!(parsed.headers.len(), 1);
+            assert_eq!(parsed.headers[0].source_address.to_string(), expected);
+            assert_eq!(parsed.headers[0].source_port, 32123);
+            assert_eq!(parsed.headers[0].destination_port, 8891);
+        }
+        assert!(mapping_proxy_header("0.0.0.0:1".parse()?, "127.0.0.1:8891".parse()?).is_err());
+        Ok(())
     }
 }

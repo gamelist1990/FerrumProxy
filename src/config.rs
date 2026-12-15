@@ -327,6 +327,13 @@ pub struct HttpTargetMapping {
     /// Replace client-provided forwarding identity with the accepted socket IP.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overwrite_x_forwarded_for: bool,
+    /// Prefix each HTTP origin connection with the accepted peer's PROXY v2 identity.
+    #[serde(
+        default,
+        rename = "sendProxyV2",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub send_proxy_v2: bool,
     pub path: String,
     #[serde(default)]
     pub target: Option<ProxyTarget>,
@@ -587,6 +594,17 @@ impl ListenerRule {
             .max_by_key(|mapping| (mapping.hostname.is_some(), mapping.path.len()))
     }
 
+    /// On mixed PROXY v2 listeners, an unknown host or unmapped path must
+    /// not fall through to a legacy catch-all (including path-only routes).
+    pub fn requires_explicit_mapping(&self, selected: Option<&HttpTargetMapping>) -> bool {
+        !selected.is_some_and(|mapping| {
+            mapping.hostname.is_some() && mapping.origins().iter().any(|t| t.tcp.is_some())
+        }) && self
+            .http_mappings
+            .iter()
+            .any(|mapping| mapping.send_proxy_v2)
+    }
+
     pub fn http_targets_for_request(
         &self,
         protocol: Protocol,
@@ -644,6 +662,10 @@ impl ProxyTarget {
 }
 
 impl HttpTargetMapping {
+    pub fn protects_identity(&self) -> bool {
+        self.send_proxy_v2 || self.overwrite_x_forwarded_for
+    }
+
     pub fn origins(&self) -> &[ProxyTarget] {
         if self.targets.is_empty() {
             self.target.as_slice()

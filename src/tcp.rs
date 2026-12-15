@@ -236,10 +236,15 @@ async fn handle_client(
         "HTTP Host is required for hostname routing"
     );
     let request_path = http_request_path(initial_payload);
-    if let Some(mapping) = rule
-        .http_mapping_for_request(request_path.as_deref(), request_host.as_deref())
-        .filter(|m| m.overwrite_x_forwarded_for)
-    {
+    let selected = rule.http_mapping_for_request(request_path.as_deref(), request_host.as_deref());
+    if rule.requires_explicit_mapping(selected) {
+        client
+            .write_all(b"HTTP/1.1 421 Misdirected Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await?;
+        client.shutdown().await?;
+        return Ok(());
+    }
+    if let Some(mapping) = selected.filter(|m| m.protects_identity()) {
         // Never pass this connection to the raw splice, including pipelined bytes.
         anyhow::ensure!(
             host_routing && parsed.payload_offset == 0 && !rule.haproxy,
