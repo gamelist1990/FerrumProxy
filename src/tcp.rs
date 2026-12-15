@@ -35,12 +35,12 @@ trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T> AsyncStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 type BoxedStream = Box<dyn AsyncStream>;
 
-pub async fn start_tcp_proxy(rule: Arc<ListenerRule>, runtime: Arc<AppRuntime>) -> Result<()> {
-    let port = rule.tcp.context("TCP listener missing port")?;
-    let bind = format!("{}:{port}", rule.bind);
-    let listener = TcpListener::bind(&bind)
-        .await
-        .with_context(|| format!("failed to bind TCP listener {bind}"))?;
+pub async fn start_tcp_proxy(
+    rule: Arc<ListenerRule>,
+    runtime: Arc<AppRuntime>,
+    listener: TcpListener,
+) -> Result<()> {
+    let bind = listener.local_addr()?;
     let mut tls_acceptor = resolve_tls_acceptor(rule.https.as_ref())?;
     let mut tls_stamp = certificate_stamp(rule.https.as_ref());
     let mut certificate_reload = tokio::time::interval(Duration::from_secs(60));
