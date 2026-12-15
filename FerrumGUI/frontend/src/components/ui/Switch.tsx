@@ -6,15 +6,17 @@ interface SwitchProps {
   checked: boolean;
   onChange: (checked: boolean) => void;
   className?: string;
+  disabled?: boolean;
 }
 
-export const Switch: React.FC<SwitchProps> = ({ label, checked, onChange, className = '' }) => {
+export const Switch: React.FC<SwitchProps> = ({ label, checked, onChange, disabled = false, className = '' }) => {
   return (
     <label className={`ui-switch ${className}`}>
       <input
         type="checkbox"
         className="ui-switch-input"
         checked={checked}
+        disabled={disabled}
         onChange={(e) => onChange(e.target.checked)}
       />
       <div className="ui-switch-track">

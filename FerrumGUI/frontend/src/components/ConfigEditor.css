@@ -112,3 +112,24 @@
  .route-preset-actions .ui-button { width: 100%; }
  .route-target > .flex { align-items: flex-start; gap: 0.5rem; flex-wrap: wrap; }
 }
+
+.listener-route-card .ui-switch:has(:disabled) { cursor: not-allowed; opacity: 0.6; }
+.mapping-identity { min-inline-size: 0; padding: 0; margin: 1rem 0 1.5rem; border: 0; }
+.mapping-identity legend { padding: 0; }
+.identity-options { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.4rem; }
+.identity-options label {
+  display: flex; align-items: center; gap: 0.5rem; min-height: 44px;
+  padding: 0.5rem 0.75rem; cursor: pointer; border: 1px solid var(--border-color);
+  border-radius: 8px; font-size: 0.85rem; color: var(--text-primary);
+}
+.identity-options label:has(:checked) {
+  border-color: var(--primary-color);
+  background: color-mix(in srgb, var(--primary-color) 10%, var(--bg-tertiary));
+}
+.identity-options input { accent-color: var(--primary-color); margin: 0; }
+.identity-options label:has(:disabled) { cursor: not-allowed; opacity: 0.6; }
+.mapping-identity p { margin: 0.5rem 0 0; overflow-wrap: anywhere; line-height: 1.5; }
+@media (max-width: 520px) {
+  .identity-options { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .identity-options span { overflow-wrap: anywhere; }
+}

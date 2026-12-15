@@ -50,7 +50,9 @@ export interface ListenerConfig {
   target?: ProxyTargetConfig;
   targets?: ProxyTargetConfig[];
   httpMappings?: Array<{
-      hostname?: string;
+    hostname?: string;
+    sendProxyV2?: boolean;
+    overwriteXForwardedFor?: boolean;
     path?: string;
     target?: ProxyTargetConfig;
     targets?: ProxyTargetConfig[];

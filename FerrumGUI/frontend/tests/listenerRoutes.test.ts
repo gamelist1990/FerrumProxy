@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { createListenerRoute, listenerPortsConflict } from '../src/components/config/listenerRoutes';
+import { createListenerRoute, listenerPortsConflict, mappingIdentity, withMappingIdentity } from '../src/components/config/listenerRoutes';
 import { ConfigManager } from '../../src/configManager';
 import { mkdtemp, readFile, unlink, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -76,4 +76,20 @@ describe('multiple public routes to one server', () => {
     a.tcp = 80;
     expect(JSON.parse(JSON.stringify(a)).targets[0].tcp).toBe(8123);
   });
+});
+
+test('client identity is opt-in and switching it keeps the mapping and all origins intact', () => {
+  const route = { hostname: 'example.org', path: '/', targets: [
+    { host: '192.0.2.5', tcp: 8891 }, { host: '192.0.2.6', tcp: 8891 },
+  ] };
+  expect(mappingIdentity(route)).toBe('inherit');
+  const v2 = withMappingIdentity(route, 'sendProxyV2');
+  const xff = withMappingIdentity(v2, 'overwriteXForwardedFor');
+  expect(v2).toEqual({ ...route, sendProxyV2: true });
+  expect(xff).toEqual({ ...route, overwriteXForwardedFor: true });
+  expect(mappingIdentity(v2)).toBe('sendProxyV2');
+  expect(mappingIdentity(xff)).toBe('overwriteXForwardedFor');
+  expect(mappingIdentity({ ...v2, ...xff })).toBe('conflict');
+  expect(withMappingIdentity(xff, 'inherit')).toEqual(route);
+  expect(mappingIdentity(route)).toBe('inherit');
 });

@@ -4,6 +4,7 @@ import YAML from 'yaml';
 import { EventEmitter } from 'events';
 import chalk from 'chalk';
 import { isIP } from 'net';
+import { validateHttpIdentity } from './httpIdentity.js';
 import { validateIpBlockConfig, type IpBlockConfig } from './ipBlockConfig.js';
 
 export interface FerrumProxyConfig {
@@ -91,6 +92,8 @@ export interface FerrumProxyConfig {
     }>;
     httpMappings?: Array<{
       hostname?: string;
+      sendProxyV2?: boolean;
+      overwriteXForwardedFor?: boolean;
       path: string;
       target?: {
         host?: string;
@@ -320,6 +323,7 @@ export class ConfigManager extends EventEmitter {
       if (!Array.isArray(config.listeners)) {
         errors.push('listeners must be an array');
       } else {
+        errors.push(...validateHttpIdentity(config.listeners));
         config.listeners.forEach((listener, index) => {
           if (listener.nethernetDiagnostics !== undefined && typeof listener.nethernetDiagnostics !== 'boolean') {
             errors.push(`listeners[${index}].nethernetDiagnostics must be boolean`);

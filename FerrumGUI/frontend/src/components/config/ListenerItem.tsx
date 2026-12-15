@@ -10,6 +10,8 @@ import {
   type ListenerConfig,
 } from '../../api';
 import { t } from '../../lang';
+import { MappingIdentity } from './MappingIdentity';
+import { mappingIdentity, withMappingIdentity } from './listenerRoutes';
 
 interface ListenerItemProps {
   instanceId: string;
@@ -86,6 +88,7 @@ export const ListenerItem: React.FC<ListenerItemProps> = ({
       : [];
   const httpMappings = listener.httpMappings ?? [];
   const hasHttpMappings = httpMappings.length > 0;
+  const hasClientIdentity = httpMappings.some(mapping => mappingIdentity(mapping) !== 'inherit');
   const tcpEnabled = hasPort(listener.tcp);
   const udpEnabled = hasPort(listener.udp);
 
@@ -147,7 +150,7 @@ export const ListenerItem: React.FC<ListenerItemProps> = ({
         return { ...mapping, path: String(value ?? '/') };
       }
       const nextTarget = { ...target, [field]: value };
-      return { ...mapping, target: nextTarget, targets: [nextTarget] };
+      return { ...mapping, target: nextTarget, targets: [nextTarget, ...(mapping.targets?.slice(1) ?? [])] };
     });
     onHttpMappingsChange(nextMappings);
   };
@@ -296,6 +299,7 @@ export const ListenerItem: React.FC<ListenerItemProps> = ({
         <Switch
           label={t('nethernetTransport')}
           checked={listener.bedrockTransport === 'nethernet'}
+          disabled={hasClientIdentity && listener.bedrockTransport !== 'nethernet'}
           onChange={(checked) => onChange('bedrockTransport', checked ? 'nethernet' : 'raknet')}
         />
         {listener.bedrockTransport === 'nethernet' && (
@@ -324,8 +328,10 @@ export const ListenerItem: React.FC<ListenerItemProps> = ({
         <Switch
           label="HAProxy Protocol"
           checked={listener.haproxy || false}
+          disabled={hasClientIdentity && !listener.haproxy}
           onChange={(checked) => onChange('haproxy', checked)}
         />
+        {hasClientIdentity && <p className="ui-help-text">{t('identityListenerHint')}</p>}
       </div>
 
       {listener.bedrockTransport !== 'nethernet' && <div className="mt-4 mb-4">
@@ -490,7 +496,7 @@ export const ListenerItem: React.FC<ListenerItemProps> = ({
 
       <p className="text-sm text-secondary mb-4">
         {hasHttpMappings
-          ? (t('optionalFallbackTargets') || 'With HTTP mappings, standard targets are optional fallbacks for unmatched or non-HTTP TCP traffic.')
+          ? httpMappings.some(mapping => mapping.sendProxyV2) ? t('identityNoFallback') : (t('optionalFallbackTargets') || 'With HTTP mappings, standard targets are optional fallbacks for unmatched or non-HTTP TCP traffic.')
           : (t('fallbackOrder') || 'Targets are tried in order. If the first target fails, the next target is used.')}
       </p>
 
@@ -581,7 +587,7 @@ export const ListenerItem: React.FC<ListenerItemProps> = ({
         + {t('addTargetServer') || 'Add Target Server'}
       </Button>
 
-      {(listener.tcp || listener.https?.enabled) && (
+      {(listener.tcp || listener.https?.enabled || hasHttpMappings) && (
         <>
           <details className="route-http-details" open={hasHttpMappings || undefined}>
           <summary>{t('httpPathMappings')} <span className="route-count">{httpMappings.length}</span></summary>
@@ -592,6 +598,8 @@ export const ListenerItem: React.FC<ListenerItemProps> = ({
 
           {httpMappings.map((mapping, mappingIndex) => {
             const target = mapping.targets?.[0] ?? mapping.target ?? createEmptyTarget();
+            const identity = mappingIdentity(mapping);
+            const protectedRoute = identity !== 'inherit';
             return (
               <div key={mappingIndex} className="mb-4">
                 <div className="flex justify-between items-center mb-2">
@@ -609,7 +617,7 @@ export const ListenerItem: React.FC<ListenerItemProps> = ({
 
                 <div className="ui-grid">
                   <Input
-                    label={t('routingHostname')}
+                    label={protectedRoute ? t('identityHostname') : t('routingHostname')}
                     value={mapping.hostname || ''}
                     onChange={(e) => updateHttpMapping(mappingIndex, 'hostname', e.target.value)}
                     placeholder="share.pexserver.com"
@@ -621,10 +629,10 @@ export const ListenerItem: React.FC<ListenerItemProps> = ({
                     placeholder="/"
                   />
                   <Input
-                    label={t('targetUrl') || 'Target URL'}
+                    label={protectedRoute ? t('identityTargetIp') : t('targetUrl')}
                     value={target.host || ''}
                     onChange={(e) => updateHttpMapping(mappingIndex, 'host', e.target.value)}
-                    placeholder="https://example.com/base"
+                    placeholder={protectedRoute ? '192.0.2.10' : 'https://example.com/base'}
                   />
                   <Input
                     label={t('targetTcpPort')}
@@ -632,9 +640,16 @@ export const ListenerItem: React.FC<ListenerItemProps> = ({
                   min={1} max={65535} step={1}
                     value={target.tcp || ''}
                     onChange={(e) => updateHttpMapping(mappingIndex, 'tcp', parseOptionalPort(e.target.value))}
-                    placeholder="auto"
+                    placeholder={protectedRoute ? '8891' : 'auto'}
                   />
                 </div>
+                <MappingIdentity
+                  value={identity}
+                  blocked={!!listener.haproxy || listener.bedrockTransport === 'nethernet' || !tcpEnabled}
+                  onChange={mode => onHttpMappingsChange(httpMappings.map((item, currentIndex) =>
+                    currentIndex === mappingIndex ? withMappingIdentity(item, mode) : item
+                  ))}
+                />
               </div>
             );
           })}

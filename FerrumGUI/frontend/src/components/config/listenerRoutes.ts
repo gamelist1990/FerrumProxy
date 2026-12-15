@@ -24,3 +24,22 @@ export function listenerPortsConflict(a: ListenerConfig, b: ListenerConfig): boo
   return overlaps && (['tcp', 'udp'] as const).some(protocol =>
     a[protocol] !== undefined && a[protocol] === b[protocol]);
 }
+
+type HttpMapping = NonNullable<ListenerConfig['httpMappings']>[number];
+export type IdentityMode = 'inherit' | 'sendProxyV2' | 'overwriteXForwardedFor';
+
+export function mappingIdentity(mapping: HttpMapping): IdentityMode | 'conflict' {
+  if (mapping.sendProxyV2 && mapping.overwriteXForwardedFor) return 'conflict';
+  if (mapping.sendProxyV2) return 'sendProxyV2';
+  if (mapping.overwriteXForwardedFor) return 'overwriteXForwardedFor';
+  return 'inherit';
+}
+
+// A single selection cannot turn on both fields. Omit disabled keys for legacy cores.
+export function withMappingIdentity(mapping: HttpMapping, mode: IdentityMode): HttpMapping {
+  const next = { ...mapping };
+  delete next.sendProxyV2;
+  delete next.overwriteXForwardedFor;
+  if (mode !== 'inherit') next[mode] = true;
+  return next;
+}
