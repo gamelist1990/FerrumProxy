@@ -24,6 +24,8 @@ use crate::runtime::{AppRuntime, PerformanceMetrics};
 use crate::tcp_tuning::{apply_tcp_buffer_sizes, apply_tcp_keepalive, apply_tcp_nodelay};
 use crate::tls_config::{certificate_stamp, resolve_tls_acceptor};
 
+mod trusted_http;
+
 const INITIAL_CLIENT_DATA_TIMEOUT_MSG: &str = "timed out waiting for initial client data";
 // Keep reads large enough to consume the 1 MiB frames used by the upload path
 // without forcing the relay through dozens of Tokio read/write cycles.
@@ -233,9 +235,21 @@ async fn handle_client(
         !host_routing || (request_host.is_some() && http_request_path(initial_payload).is_some()),
         "HTTP Host is required for hostname routing"
     );
+    let request_path = http_request_path(initial_payload);
+    if let Some(mapping) = rule
+        .http_mapping_for_request(request_path.as_deref(), request_host.as_deref())
+        .filter(|m| m.overwrite_x_forwarded_for)
+    {
+        // Never pass this connection to the raw splice, including pipelined bytes.
+        anyhow::ensure!(
+            host_routing && parsed.payload_offset == 0 && !rule.haproxy,
+            "trusted HTTP forwarding requires a direct transport peer and HTTP origin"
+        );
+        return trusted_http::serve(client, first_buf, client_addr, &rule, mapping, &runtime).await;
+    }
     let mapped_targets = rule.http_targets_for_request(
         Protocol::Tcp,
-        http_request_path(initial_payload).as_deref(),
+        request_path.as_deref(),
         request_host.as_deref(),
     );
     let targets = if mapped_targets.is_empty() {
@@ -258,6 +272,10 @@ async fn handle_client(
                 continue;
             }
         };
+        anyhow::ensure!(
+            !rule.reserved_http_origin(target_addr),
+            "unprotected route resolved to a reserved HTTP origin"
+        );
         debug!("TCP connect {original_client} => {target_addr}");
 
         match connect_target(&target, target_addr, runtime.timeouts.connect).await {

@@ -101,6 +101,11 @@ listeners:
     # /pages/example is routed to /pages before /.
     httpMappings:
       # Optional hostname: exact HTTP Host match on a shared HTTP/HTTPS port.
+      # Dedicated direct HTTP backend only; see docs/http-host-routing.md.
+      # - hostname: site.example
+      #   path: /
+      #   overwriteXForwardedFor: true  # default false; haproxy must be false
+      #   target: { host: 192.0.2.10, tcp: 8890 }
       # - hostname: share.pexserver.com
       #   path: /
       #   target: { host: 100.69.76.52, tcp: 8100 }

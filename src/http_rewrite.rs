@@ -70,7 +70,7 @@ pub fn http_request_host(buf: &[u8]) -> anyhow::Result<Option<String>> {
     }
     Ok(host)
 }
-fn normalize_http_authority(value: &str) -> anyhow::Result<String> {
+pub(crate) fn normalize_http_authority(value: &str) -> anyhow::Result<String> {
     anyhow::ensure!(!value.is_empty() && value.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b':' | b'[' | b']')), "invalid Host header");
     let parsed = url::Url::parse(&format!("http://{value}/"))?;
     Ok(parsed

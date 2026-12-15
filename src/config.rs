@@ -269,6 +269,9 @@ pub struct ListenerRule {
     pub targets: Vec<ProxyTarget>,
     #[serde(default)]
     pub http_mappings: Vec<HttpTargetMapping>,
+    // Populated only after full config validation. Never serialized.
+    #[serde(skip)]
+    identity_origins: std::sync::Arc<std::collections::HashSet<std::net::SocketAddr>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -321,6 +324,9 @@ pub struct HttpTargetMapping {
     /// Optional exact HTTP Host name. Host-specific routes precede path-only routes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,
+    /// Replace client-provided forwarding identity with the accepted socket IP.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overwrite_x_forwarded_for: bool,
     pub path: String,
     #[serde(default)]
     pub target: Option<ProxyTarget>,
@@ -360,7 +366,9 @@ impl ProxyConfig {
         let mut config: Self = serde_yaml::from_str(&text)
             .with_context(|| format!("failed to parse config {}", path.display()))?;
         config.normalize_targets();
-        for listener in &config.listeners {
+        let protected = std::sync::Arc::new(crate::forwarded::validate(&config)?);
+        for listener in &mut config.listeners {
+            listener.identity_origins = protected.clone();
             if listener.https.as_ref().is_some_and(|tls| tls.http3) {
                 anyhow::ensure!(
                     listener.https.as_ref().is_some_and(|tls| tls.enabled)
@@ -515,6 +523,14 @@ listeners:
 }
 
 impl ListenerRule {
+    pub fn reserved_http_origin(&self, addr: std::net::SocketAddr) -> bool {
+        !self.identity_origins.is_empty()
+            && self.identity_origins.contains(&std::net::SocketAddr::new(
+                addr.ip().to_canonical(),
+                addr.port(),
+            ))
+    }
+
     pub fn uses_raknet_udp(&self) -> bool {
         self.bedrock_transport == BedrockTransport::Raknet
     }
@@ -554,35 +570,34 @@ impl ListenerRule {
             .collect()
     }
 
+    pub fn http_mapping_for_request(
+        &self,
+        request_path: Option<&str>,
+        request_host: Option<&str>,
+    ) -> Option<&HttpTargetMapping> {
+        let path = request_path?;
+        self.http_mappings
+            .iter()
+            .filter(|mapping| {
+                path_matches_mapping(path, &mapping.path)
+                    && mapping.hostname.as_deref().is_none_or(|host| {
+                        request_host.is_some_and(|actual| host.eq_ignore_ascii_case(actual))
+                    })
+            })
+            .max_by_key(|mapping| (mapping.hostname.is_some(), mapping.path.len()))
+    }
+
     pub fn http_targets_for_request(
         &self,
         protocol: Protocol,
         request_path: Option<&str>,
         request_host: Option<&str>,
     ) -> Vec<ProxyTarget> {
-        let Some(request_path) = request_path else {
+        let Some(mapping) = self.http_mapping_for_request(request_path, request_host) else {
             return Vec::new();
         };
 
-        let Some(mapping) = self
-            .http_mappings
-            .iter()
-            .filter(|mapping| {
-                path_matches_mapping(request_path, &mapping.path)
-                    && mapping.hostname.as_deref().is_none_or(|host| {
-                        request_host.is_some_and(|actual| host.eq_ignore_ascii_case(actual))
-                    })
-            })
-            .max_by_key(|mapping| (mapping.hostname.is_some(), mapping.path.len()))
-        else {
-            return Vec::new();
-        };
-
-        let mut targets = if mapping.targets.is_empty() {
-            mapping.target.iter().cloned().collect::<Vec<_>>()
-        } else {
-            mapping.targets.clone()
-        };
+        let mut targets = mapping.origins().to_vec();
 
         targets.retain(|target| match protocol {
             Protocol::Tcp => target.tcp.is_some(),
@@ -629,6 +644,14 @@ impl ProxyTarget {
 }
 
 impl HttpTargetMapping {
+    pub fn origins(&self) -> &[ProxyTarget] {
+        if self.targets.is_empty() {
+            self.target.as_slice()
+        } else {
+            &self.targets
+        }
+    }
+
     fn normalize(&mut self) {
         self.path = normalize_mapping_path(&self.path);
         self.hostname = self

@@ -3,6 +3,7 @@ mod config;
 mod ddos_guard;
 mod discord;
 mod firewall;
+mod forwarded;
 mod http3;
 mod http_rewrite;
 mod ip_block;
