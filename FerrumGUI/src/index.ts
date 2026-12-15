@@ -1,4 +1,5 @@
 import { certificateCoversDomains } from './certificateDomains';
+import { RestartBudget } from './restartBudget.js';
 import express from 'express';
 import cookieParser from 'cookie-parser';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -1421,7 +1422,7 @@ processManager.on('log', (instanceId: string, type: string, message: string, tim
 });
 
 
-const restartAttempts: Map<string, { count: number; firstAttemptAt: number }> = new Map();
+const restartAttempts = new RestartBudget();
 const intentionalStops: Set<string> = new Set();
 
 function markIntentionalStop(instanceId: string): void {
@@ -1457,27 +1458,15 @@ processManager.on('exit', async (instanceId: string, code: number, signal: strin
     }
 
     if (!guiUpdating && instance && instance.autoRestart) {
-      const now = Date.now();
-      const info = restartAttempts.get(instanceId) || { count: 0, firstAttemptAt: now };
-
-      
-      if (now - info.firstAttemptAt > 60_000) {
-        info.count = 0;
-        info.firstAttemptAt = now;
-      }
-
-      if (info.count >= 5) {
-        
-        console.warn(`Auto-restart: giving up restarting ${instanceId} after ${info.count} attempts`);
-        broadcast({ type: 'autoRestartFailed', instanceId, attempts: info.count });
+      const attempt = restartAttempts.next(instanceId);
+      if (attempt === null) {
+        console.warn(`Auto-restart: giving up restarting ${instanceId} after ${restartAttempts.limit} attempts`);
+        broadcast({ type: 'autoRestartFailed', instanceId, attempts: restartAttempts.limit });
         return;
       }
 
-      info.count += 1;
-      restartAttempts.set(instanceId, info);
-
-      const backoffMs = 1000 * info.count; 
-      console.log(`Auto-restart: will attempt to restart ${instanceId} in ${backoffMs}ms (attempt ${info.count})`);
+      const backoffMs = 1000 * attempt;
+      console.log(`Auto-restart: will attempt to restart ${instanceId} in ${backoffMs}ms (attempt ${attempt})`);
       setTimeout(async () => {
         try {
           if (guiUpdating) return;
@@ -1504,9 +1493,7 @@ processManager.on('exit', async (instanceId: string, code: number, signal: strin
           await serviceManager.setPid(instanceId, pid);
           configManager.watch(instanceId, startInstance.configPath);
 
-          
-          restartAttempts.delete(instanceId);
-
+          // A PID is not proof the listeners bound. Keep the budget across quick exits.
           broadcast({ type: 'instanceStarted', instanceId, pid });
           broadcast({ type: 'instances', data: serviceManager.getAll() });
           console.log(`Auto-restart: restarted ${instanceId} (PID ${pid})`);
