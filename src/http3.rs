@@ -1,13 +1,17 @@
 //! Standards HTTP/3 termination with bounded streaming to HTTP/1.1 origins.
 use crate::{
     config::{ListenerRule, Protocol},
+    forwarded::{
+        mapping_proxy_header, overwrite_identity, strip_hop_headers, strip_identity,
+        wait_while_upload_active,
+    },
     proxy_protocol::build_proxy_v2_header,
     runtime::AppRuntime,
     tls_config::{certificate_stamp, resolve_quic_config},
 };
 use anyhow::{ensure, Context, Result};
 use bytes::{Buf, Bytes};
-use http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
+use http::{HeaderValue, Request, Response, StatusCode};
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::Frame;
 use hyper_util::rt::TokioIo;
@@ -19,23 +23,6 @@ use tokio::{
     time::timeout,
 };
 use tokio_stream::wrappers::ReceiverStream;
-
-// Response headers normally arrive only after the request body. Limit inactivity,
-// not the total upload duration, so low-bandwidth clients can keep streaming.
-async fn wait_while_upload_active<F: std::future::Future>(
-    response: F,
-    activity: &Notify,
-    idle: Duration,
-) -> Result<F::Output> {
-    tokio::pin!(response);
-    loop {
-        tokio::select! {
-            result = &mut response => return Ok(result),
-            _ = activity.notified() => {},
-            _ = tokio::time::sleep(idle) => anyhow::bail!("HTTP/3 origin inactive"),
-        }
-    }
-}
 
 pub async fn start_http3_proxy(rule: Arc<ListenerRule>, runtime: Arc<AppRuntime>) -> Result<()> {
     let tls = rule
@@ -125,30 +112,6 @@ pub async fn start_http3_proxy(rule: Arc<ListenerRule>, runtime: Arc<AppRuntime>
     }
     Ok(())
 }
-fn strip_hop_headers(headers: &mut HeaderMap) {
-    let named: Vec<String> = headers
-        .get_all("connection")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(',').map(|v| v.trim().to_owned()))
-        .collect();
-    for name in named {
-        headers.remove(name);
-    }
-    for name in [
-        "connection",
-        "proxy-connection",
-        "keep-alive",
-        "transfer-encoding",
-        "upgrade",
-        "te",
-        "trailer",
-        "proxy-authenticate",
-        "proxy-authorization",
-    ] {
-        headers.remove(name);
-    }
-}
 async fn forward(
     request: Request<()>,
     stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
@@ -171,7 +134,11 @@ async fn forward(
             .as_deref()
             .is_some_and(|host| host.eq_ignore_ascii_case(&hostname))
     });
-    if !explicit || request.method() == http::Method::CONNECT {
+    let selected = rule.http_mapping_for_request(Some(request.uri().path()), Some(&hostname));
+    if !explicit
+        || rule.requires_explicit_mapping(selected)
+        || request.method() == http::Method::CONNECT
+    {
         send.send_response(
             Response::builder()
                 .status(StatusCode::MISDIRECTED_REQUEST)
@@ -180,6 +147,18 @@ async fn forward(
         .await?;
         send.finish().await?;
         return Ok(());
+    }
+    let protected = selected.is_some_and(|m| m.protects_identity());
+    let send_proxy_v2 = selected.is_some_and(|m| m.send_proxy_v2);
+    if protected {
+        // QUIC source validation is required at accept; migration is disabled.
+        ensure!(
+            !rule.haproxy
+                && !request.headers().contains_key(http::header::CONNECTION)
+                && !request.headers().contains_key(http::header::UPGRADE)
+                && crate::http_rewrite::normalize_http_authority(&authority)? == hostname,
+            "invalid trusted HTTP/3 authority or origin transport"
+        );
     }
     let target = rule
         .http_targets_for_request(Protocol::Tcp, Some(request.uri().path()), Some(&hostname))
@@ -191,13 +170,28 @@ async fn forward(
         target.url_protocol.as_deref() != Some("https"),
         "HTTP/3 HTTPS origins not configured"
     );
-    let mut socket = timeout(
-        runtime.timeouts.connect,
-        TcpStream::connect((target.host.as_str(), target.tcp.context("origin port")?)),
-    )
+    let mut socket = timeout(runtime.timeouts.connect, async {
+        let addresses: Vec<_> =
+            tokio::net::lookup_host((target.host.as_str(), target.tcp.context("origin port")?))
+                .await?
+                .collect();
+        ensure!(
+            protected
+                || !addresses
+                    .iter()
+                    .any(|addr| rule.reserved_http_origin(*addr)),
+            "unprotected HTTP/3 route resolved to a reserved HTTP origin"
+        );
+        // Connect only to the exact addresses just checked, without re-resolving.
+        Ok::<_, anyhow::Error>(TcpStream::connect(addresses.as_slice()).await?)
+    })
     .await??;
     socket.set_nodelay(true)?;
-    if rule.haproxy {
+    if send_proxy_v2 {
+        let prefix = mapping_proxy_header(peer, socket.peer_addr()?)?;
+        timeout(runtime.timeouts.connect, socket.write_all(&prefix)).await??;
+        runtime.metrics.tcp_client_to_target_bytes(prefix.len());
+    } else if rule.haproxy {
         let destination = socket.peer_addr()?;
         socket
             .write_all(&build_proxy_v2_header(
@@ -221,6 +215,11 @@ async fn forward(
     parts.uri = path.parse()?;
     parts.version = http::Version::HTTP_11;
     strip_hop_headers(&mut parts.headers);
+    if send_proxy_v2 {
+        strip_identity(&mut parts.headers);
+    } else if protected {
+        overwrite_identity(&mut parts.headers, peer)?;
+    }
     parts
         .headers
         .insert(http::header::HOST, HeaderValue::from_str(&authority)?);
@@ -334,6 +333,21 @@ mod tests {
     #[tokio::test]
     async fn quic_streams_forward_proxy_identity_bodies_ranges_and_do_not_block_each_other(
     ) -> Result<()> {
+        exercise_quic(false, false).await
+    }
+
+    #[tokio::test]
+    async fn quic_uses_validated_peer_for_each_opted_in_stream() -> Result<()> {
+        exercise_quic(true, false).await
+    }
+
+    #[tokio::test]
+    async fn quic_per_mapping_proxy_v2_strips_client_identity_and_prefixes_every_stream(
+    ) -> Result<()> {
+        exercise_quic(false, true).await
+    }
+
+    async fn exercise_quic(overwrite: bool, send_proxy_v2: bool) -> Result<()> {
         crate::install_rustls_crypto_provider();
         let dir = std::env::temp_dir().join(format!("ferrum-h3-{}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir)?;
@@ -369,7 +383,10 @@ mod tests {
         let port = std::net::UdpSocket::bind("127.0.0.1:0")?
             .local_addr()?
             .port();
-        let rule: ListenerRule=serde_yaml::from_str(&format!("bind: 127.0.0.1\ntcp: {port}\nhaproxy: true\nhttps:\n  enabled: true\n  http3: true\n  autoDetect: false\n  certPath: {}\n  keyPath: {}\nhttpMappings:\n  - hostname: localhost\n    path: /\n    target: {{host: 127.0.0.1, tcp: {backend_port}}}\n",cert.display(),key.display()))?;
+        let mut rule: ListenerRule=serde_yaml::from_str(&format!("bind: 127.0.0.1\ntcp: {port}\nhaproxy: true\nhttps:\n  enabled: true\n  http3: true\n  autoDetect: false\n  certPath: {}\n  keyPath: {}\nhttpMappings:\n  - hostname: localhost\n    path: /\n    target: {{host: 127.0.0.1, tcp: {backend_port}}}\n",cert.display(),key.display()))?;
+        rule.haproxy = !(overwrite || send_proxy_v2);
+        rule.http_mappings[0].send_proxy_v2 = send_proxy_v2;
+        rule.http_mappings[0].overwrite_x_forwarded_for = overwrite;
         let release = Arc::new(tokio::sync::Notify::new());
         let release_backend = release.clone();
         let origin = tokio::spawn(async move {
@@ -378,10 +395,25 @@ mod tests {
                 let (mut socket, _) = backend.accept().await.unwrap();
                 let release = release_backend.clone();
                 jobs.spawn(async move {
-                    let mut pp=[0;28];socket.read_exact(&mut pp).await.unwrap();
-                    let identity=crate::proxy_protocol::parse_proxy_chain(&pp).unwrap();assert_eq!(identity.headers[0].source_address.to_string(),"127.0.0.1");
+                    if !overwrite {
+                        let mut pp=[0;28];socket.read_exact(&mut pp).await.unwrap();
+                        let identity=crate::proxy_protocol::parse_proxy_chain(&pp).unwrap();assert_eq!(identity.headers[0].source_address.to_string(),"127.0.0.1");
+                    }
                     let mut header=Vec::new();while !header.ends_with(b"\r\n\r\n") {header.push(socket.read_u8().await.unwrap());}
                     let header=String::from_utf8(header).unwrap().to_lowercase();assert!(header.contains("host: localhost"));
+                    if overwrite {
+                        assert_eq!(header.matches("x-forwarded-for:").count(), 1);
+                        assert!(header.contains("\r\nx-forwarded-for: 127.0.0.1\r\n"));
+                        assert!(!header.contains("\r\nforwarded:"));
+                        assert!(!header.contains("\r\nx-real-ip:"));
+                    } else if send_proxy_v2 {
+                        assert!(!header.contains("\r\nx-forwarded-for:"));
+                        assert!(!header.contains("\r\nforwarded:"));
+                        assert!(!header.contains("\r\nx-real-ip:"));
+                    } else if header.starts_with("get /fast ") {
+                        assert!(header.contains("x-forwarded-for: 192.0.2.1"));
+                        assert!(header.contains("x-real-ip: 192.0.2.1"));
+                    }
                     let body=if header.starts_with("post ") { let mut body=Vec::new();
                         if header.contains("content-length: 11") { body.resize(11,0); socket.read_exact(&mut body).await.unwrap(); }
                         else {
@@ -445,6 +477,10 @@ mod tests {
                 Request::builder()
                     .uri("https://localhost/fast")
                     .header("Range", "bytes=0-1")
+                    .header("x-forwarded-for", "192.0.2.1")
+                    .header("x-forwarded-for", "192.0.2.2")
+                    .header("x-real-ip", "192.0.2.1")
+                    .header("forwarded", "for=192.0.2.2")
                     .body(())?,
             )
             .await?;

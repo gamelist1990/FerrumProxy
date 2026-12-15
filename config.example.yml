@@ -101,6 +101,18 @@ listeners:
     # /pages/example is routed to /pages before /.
     httpMappings:
       # Optional hostname: exact HTTP Host match on a shared HTTP/HTTPS port.
+      # Dedicated direct HTTP backend only; see docs/http-host-routing.md.
+      # Set either option on an exact host/path, never both. Both default off.
+      # Enabling sendProxyV2 requires explicit host routes for all HTTP sites
+      # on this listener (unmapped hosts and paths return 421).
+      # - hostname: site.example
+      #   path: /
+      #   sendProxyV2: true  # receiver must parse PROXY v2 before HTTP
+      #   target: { host: 192.0.2.10, tcp: 8891 }
+      # - hostname: blog.example
+      #   path: /
+      #   overwriteXForwardedFor: true  # plain HTTP; haproxy must be false
+      #   target: { host: 192.0.2.10, tcp: 8890 }
       # - hostname: share.pexserver.com
       #   path: /
       #   target: { host: 100.69.76.52, tcp: 8100 }

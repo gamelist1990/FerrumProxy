@@ -3,6 +3,7 @@ mod config;
 mod ddos_guard;
 mod discord;
 mod firewall;
+mod forwarded;
 mod http3;
 mod http_rewrite;
 mod ip_block;
@@ -15,6 +16,7 @@ mod proxy_protocol;
 mod runtime;
 mod shared_relay;
 mod tcp;
+mod tcp_bind;
 mod tcp_tuning;
 mod tls_config;
 mod token_security;
@@ -56,6 +58,9 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(filter).init();
     tcp_tuning::tune_system_tcp();
 
+    // Reserve before starting manager/background tasks. A failed bind must
+    // fail this startup, not leave a manager-only process marked running.
+    let tcp_listeners = tcp_bind::prepare(&cfg.listeners).await?;
     firewall::ensure_ports_open(&cfg.firewall, &cfg.listeners);
 
     let webhooks = cfg
@@ -211,7 +216,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    for rule in cfg.listeners {
+    for (rule, tcp_listener) in cfg.listeners.into_iter().zip(tcp_listeners) {
         if rule
             .https
             .as_ref()
@@ -225,11 +230,11 @@ async fn main() -> Result<()> {
                 }
             });
         }
-        if rule.tcp.is_some() && rule.has_targets_for(config::Protocol::Tcp) {
+        if let Some(listener) = tcp_listener {
             let rule = Arc::new(rule.clone());
             let runtime = Arc::clone(&runtime);
             tasks.spawn(async move {
-                if let Err(err) = tcp::start_tcp_proxy(rule, runtime).await {
+                if let Err(err) = tcp::start_tcp_proxy(rule, runtime, listener).await {
                     error!("TCP listener stopped: {err:#}");
                 }
             });

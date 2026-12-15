@@ -24,6 +24,8 @@ use crate::runtime::{AppRuntime, PerformanceMetrics};
 use crate::tcp_tuning::{apply_tcp_buffer_sizes, apply_tcp_keepalive, apply_tcp_nodelay};
 use crate::tls_config::{certificate_stamp, resolve_tls_acceptor};
 
+mod trusted_http;
+
 const INITIAL_CLIENT_DATA_TIMEOUT_MSG: &str = "timed out waiting for initial client data";
 // Keep reads large enough to consume the 1 MiB frames used by the upload path
 // without forcing the relay through dozens of Tokio read/write cycles.
@@ -33,12 +35,12 @@ trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T> AsyncStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 type BoxedStream = Box<dyn AsyncStream>;
 
-pub async fn start_tcp_proxy(rule: Arc<ListenerRule>, runtime: Arc<AppRuntime>) -> Result<()> {
-    let port = rule.tcp.context("TCP listener missing port")?;
-    let bind = format!("{}:{port}", rule.bind);
-    let listener = TcpListener::bind(&bind)
-        .await
-        .with_context(|| format!("failed to bind TCP listener {bind}"))?;
+pub async fn start_tcp_proxy(
+    rule: Arc<ListenerRule>,
+    runtime: Arc<AppRuntime>,
+    listener: TcpListener,
+) -> Result<()> {
+    let bind = listener.local_addr()?;
     let mut tls_acceptor = resolve_tls_acceptor(rule.https.as_ref())?;
     let mut tls_stamp = certificate_stamp(rule.https.as_ref());
     let mut certificate_reload = tokio::time::interval(Duration::from_secs(60));
@@ -233,9 +235,26 @@ async fn handle_client(
         !host_routing || (request_host.is_some() && http_request_path(initial_payload).is_some()),
         "HTTP Host is required for hostname routing"
     );
+    let request_path = http_request_path(initial_payload);
+    let selected = rule.http_mapping_for_request(request_path.as_deref(), request_host.as_deref());
+    if rule.requires_explicit_mapping(selected) {
+        client
+            .write_all(b"HTTP/1.1 421 Misdirected Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await?;
+        client.shutdown().await?;
+        return Ok(());
+    }
+    if let Some(mapping) = selected.filter(|m| m.protects_identity()) {
+        // Never pass this connection to the raw splice, including pipelined bytes.
+        anyhow::ensure!(
+            host_routing && parsed.payload_offset == 0 && !rule.haproxy,
+            "trusted HTTP forwarding requires a direct transport peer and HTTP origin"
+        );
+        return trusted_http::serve(client, first_buf, client_addr, &rule, mapping, &runtime).await;
+    }
     let mapped_targets = rule.http_targets_for_request(
         Protocol::Tcp,
-        http_request_path(initial_payload).as_deref(),
+        request_path.as_deref(),
         request_host.as_deref(),
     );
     let targets = if mapped_targets.is_empty() {
@@ -258,6 +277,10 @@ async fn handle_client(
                 continue;
             }
         };
+        anyhow::ensure!(
+            !rule.reserved_http_origin(target_addr),
+            "unprotected route resolved to a reserved HTTP origin"
+        );
         debug!("TCP connect {original_client} => {target_addr}");
 
         match connect_target(&target, target_addr, runtime.timeouts.connect).await {
