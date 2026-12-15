@@ -28,8 +28,7 @@ export function MappingIdentity({ value, blocked, onChange }: Props) {
         {blocked ? t('identityBlocked') : value === 'sendProxyV2' ? t('identityV2Hint') :
           value === 'overwriteXForwardedFor' ? t('identityXffHint') : t('identityDefaultHint')}
       </p>
-      {conflict ? <p className="route-warning" role="alert">{t('identityConflict')}</p> :
-        value !== 'inherit' && <p className="route-warning" role="status">{t('identityCompatibility')}</p>}
+      {conflict && <p className="route-warning" role="alert">{t('identityConflict')}</p>}
     </fieldset>
   );
 }

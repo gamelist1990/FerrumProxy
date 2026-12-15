@@ -239,7 +239,6 @@ export const ja_JP: Translation = {
   identityBlocked: '個別指定には TCP を有効にして、リスナーの HAProxy Protocol と NetherNet をオフにしてください。',
   identityV2Hint: '接続元IPを PROXY v2 ヘッダーで送ります。対応する専用ポートを指定してください。通常の HTTP ポートでは受信できません。',
   identityXffHint: '受信した転送元ヘッダーを取り除き、接続元IPで X-Forwarded-For を上書きします。',
-  identityCompatibility: '先に対応する FerrumProxy 本体へ更新してください。旧版はこの指定を無視するため、PROXY v2 必須の転送先には接続できません。ホスト名・転送先IP・専用TCPポートが必要です。',
   identityListenerHint: 'リスナー全体の HAProxy Protocol や NetherNet を有効にするには、各マッピングの接続元IPを「個別指定なし」に戻してください。',
   identityConflict: '接続元IPの設定が競合しています。転送方式を選び直してください。',
   httpPathMappings: 'HTTPドメイン・パスマッピング',

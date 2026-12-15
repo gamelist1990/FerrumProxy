@@ -236,7 +236,6 @@ export const en_US = {
   identityBlocked: 'Enable TCP and disable listener-wide HAProxy Protocol and NetherNet to use a mapping override.',
   identityV2Hint: 'Sends the client IP in a PROXY v2 header. Use a dedicated PROXY v2 receiver, not a regular HTTP port.',
   identityXffHint: 'Removes incoming forwarding headers and sets X-Forwarded-For to the client IP.',
-  identityCompatibility: 'Update the FerrumProxy core first. Older versions ignore this setting, so PROXY v2-only backends become unreachable. Specify the hostname, destination IP and a dedicated TCP port.',
   identityListenerHint: 'Set all mappings to No override before enabling listener-wide HAProxy Protocol or NetherNet.',
   identityConflict: 'Conflicting client IP settings. Select a single forwarding mode.',
   httpPathMappings: 'HTTP Host & Path Mappings',
