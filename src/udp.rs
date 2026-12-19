@@ -1,8 +1,8 @@
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -116,6 +116,9 @@ struct UdpSession {
     session_start: Instant,
 
     last_activity_ms: AtomicU64,
+
+    /// Lock-free cache for target index 0 (the hot path for >99% of UDP packets).
+    primary_target: OnceLock<SocketAddr>,
 
     resolved_targets: StdMutex<Vec<Option<SocketAddr>>>,
 }
@@ -483,6 +486,7 @@ async fn obtain_session(
         recv_task: StdMutex::new(None),
         session_start: Instant::now(),
         last_activity_ms: AtomicU64::new(0),
+        primary_target: OnceLock::new(),
         resolved_targets: StdMutex::new(vec![None; target_count]),
     });
     runtime.metrics.udp_session_opened();
@@ -822,7 +826,9 @@ async fn send_to_target(
     target_port: u16,
     target_index: usize,
 ) -> Result<()> {
-    let cached = {
+    let cached = if target_index == 0 {
+        session.primary_target.get().copied()
+    } else {
         let slots = session.resolved_targets.lock().unwrap();
         slots.get(target_index).copied().flatten()
     };
@@ -830,6 +836,9 @@ async fn send_to_target(
         addr
     } else {
         let resolved = resolve_target_addr(&target.host, target_port).await?;
+        if target_index == 0 {
+            let _ = session.primary_target.set(resolved);
+        }
         let mut slots = session.resolved_targets.lock().unwrap();
         if let Some(slot) = slots.get_mut(target_index) {
             *slot = Some(resolved);
@@ -887,6 +896,9 @@ async fn send_to_target(
 }
 
 async fn resolve_target_addr(host: &str, port: u16) -> Result<SocketAddr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
     let mut addrs = lookup_host((host, port))
         .await
         .with_context(|| format!("failed to resolve {host}:{port}"))?;

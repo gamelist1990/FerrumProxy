@@ -2,6 +2,8 @@ use tokio::net::TcpStream;
 use tracing::{debug, warn};
 
 #[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
 use std::{fs, path::Path, process::Command};
 #[cfg(target_os = "linux")]
 use tracing::info;
@@ -15,12 +17,36 @@ const TCP_AVAILABLE_CONGESTION_CONTROL: &str =
 const TCP_CONGESTION_CONTROL: &str = "/proc/sys/net/ipv4/tcp_congestion_control";
 #[cfg(target_os = "linux")]
 const TCP_FASTOPEN: &str = "/proc/sys/net/ipv4/tcp_fastopen";
+#[cfg(target_os = "linux")]
+const TCP_SLOW_START_AFTER_IDLE: &str = "/proc/sys/net/ipv4/tcp_slow_start_after_idle";
+#[cfg(target_os = "linux")]
+const TCP_MTU_PROBING: &str = "/proc/sys/net/ipv4/tcp_mtu_probing";
+#[cfg(target_os = "linux")]
+const CORE_RMEM_MAX: &str = "/proc/sys/net/core/rmem_max";
+#[cfg(target_os = "linux")]
+const CORE_WMEM_MAX: &str = "/proc/sys/net/core/wmem_max";
+#[cfg(target_os = "linux")]
+const CORE_NETDEV_MAX_BACKLOG: &str = "/proc/sys/net/core/netdev_max_backlog";
+
+/// Low-delay TOS value (IPTOS_LOWDELAY) for interactive game packets.
+const IPTOS_LOWDELAY: u32 = 0x10;
+/// Unsent bytes threshold for interactive/game TCP streams (16 KiB).
+/// Prevents kernel send-buffer bloat for high-RTT / packet-loss players.
+#[cfg(target_os = "linux")]
+pub const INTERACTIVE_TCP_NOTSENT_LOWAT: u32 = 16 * 1024;
+/// Unsent bytes threshold for bulk/HTTP TCP streams (128 KiB).
+#[cfg(target_os = "linux")]
+pub const BULK_TCP_NOTSENT_LOWAT: u32 = 128 * 1024;
+/// Abort stalled/half-open TCP connections after 20s instead of Linux's ~15m default.
+#[cfg(target_os = "linux")]
+const TCP_USER_TIMEOUT_MS: u32 = 20_000;
 
 pub fn tune_system_tcp() {
     #[cfg(target_os = "linux")]
     {
         tune_linux_bbr();
         tune_linux_fast_open();
+        tune_linux_low_latency_sysctls();
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -35,23 +61,93 @@ pub fn apply_tcp_nodelay(stream: &TcpStream, context: &str) {
     }
 }
 
-pub fn apply_tcp_buffer_sizes(stream: &TcpStream, context: &str) {
+/// Apply comprehensive low-latency socket tuning for TCP streams.
+///
+/// On Linux we intentionally do NOT override `SO_SNDBUF`/`SO_RCVBUF` on TCP
+/// sockets: setting them explicitly disables kernel TCP buffer autotuning
+/// (`SOCK_SNDBUF_LOCK`) and causes multi-second bufferbloat for high-RTT/lossy
+/// players. Instead, we let BBR + autotuning size the window dynamically while
+/// bounding unsent queued data via `TCP_NOTSENT_LOWAT`, enabling `TCP_QUICKACK`,
+/// `TCP_USER_TIMEOUT`, and `IPTOS_LOWDELAY`.
+pub fn apply_tcp_low_latency(stream: &TcpStream, interactive: bool, context: &str) {
+    apply_tcp_nodelay(stream, context);
+    apply_tcp_keepalive(stream, context);
+    apply_tcp_buffer_sizes(stream, context);
+
     use socket2::SockRef;
-
-    // Linux は autotuning が積極的なので大きめ (2 MiB)。Windows/その他は
-    // 過剰な SO_*BUF がスケジューラジッタを増やすので 256 KiB に抑える。
-    // どちらも 128 KiB の Windows デフォルト以上のバースト吸収能力を確保。
-    #[cfg(target_os = "linux")]
-    const TARGET_BYTES: usize = 2 * 1024 * 1024;
-    #[cfg(not(target_os = "linux"))]
-    const TARGET_BYTES: usize = 256 * 1024;
-
     let sock = SockRef::from(stream);
-    if let Err(err) = sock.set_send_buffer_size(TARGET_BYTES) {
-        warn!("Failed to enlarge TCP send buffer for {context}: {err}");
+    if let Ok(local) = stream.local_addr() {
+        if local.is_ipv4() {
+            if let Err(err) = sock.set_tos(IPTOS_LOWDELAY) {
+                debug!("Failed to set IP_TOS lowdelay for {context}: {err}");
+            }
+        }
     }
-    if let Err(err) = sock.set_recv_buffer_size(TARGET_BYTES) {
-        warn!("Failed to enlarge TCP recv buffer for {context}: {err}");
+
+    #[cfg(target_os = "linux")]
+    {
+        let fd = stream.as_raw_fd();
+        let lowat = if interactive {
+            INTERACTIVE_TCP_NOTSENT_LOWAT
+        } else {
+            BULK_TCP_NOTSENT_LOWAT
+        };
+        set_linux_sockopt_i32(fd, libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT, lowat as i32, "TCP_NOTSENT_LOWAT", context);
+        set_linux_sockopt_i32(fd, libc::IPPROTO_TCP, libc::TCP_QUICKACK, 1, "TCP_QUICKACK", context);
+        set_linux_sockopt_i32(fd, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, TCP_USER_TIMEOUT_MS as i32, "TCP_USER_TIMEOUT", context);
+        if let Ok(local) = stream.local_addr() {
+            if local.is_ipv6() {
+                set_linux_sockopt_i32(fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS, IPTOS_LOWDELAY as i32, "IPV6_TCLASS", context);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = interactive;
+    }
+}
+
+/// Re-arm Linux `TCP_QUICKACK` (which Linux resets after each ACK) to prevent
+/// 40ms delayed-ACK stalls on interactive bidirectional game packets.
+#[inline]
+pub fn rearm_tcp_quickack(stream_fd: i32) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let one: libc::c_int = 1;
+        libc::setsockopt(
+            stream_fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_QUICKACK,
+            &one as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = stream_fd;
+    }
+}
+
+pub fn apply_tcp_buffer_sizes(stream: &TcpStream, context: &str) {
+    // On Linux, keep TCP send/recv buffer autotuning unlocked so BBR can
+    // right-size buffers per client RTT without introducing bufferbloat.
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (stream, context);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        use socket2::SockRef;
+        const TARGET_BYTES: usize = 256 * 1024;
+
+        let sock = SockRef::from(stream);
+        if let Err(err) = sock.set_send_buffer_size(TARGET_BYTES) {
+            warn!("Failed to enlarge TCP send buffer for {context}: {err}");
+        }
+        if let Err(err) = sock.set_recv_buffer_size(TARGET_BYTES) {
+            warn!("Failed to enlarge TCP recv buffer for {context}: {err}");
+        }
     }
 }
 
@@ -66,6 +162,24 @@ pub fn apply_udp_buffer_sizes(socket: &tokio::net::UdpSocket, context: &str) {
     }
     if let Err(err) = sock.set_recv_buffer_size(TARGET_BYTES) {
         warn!("Failed to enlarge UDP recv buffer for {context}: {err}");
+    }
+    if let Ok(local) = socket.local_addr() {
+        if local.is_ipv4() {
+            if let Err(err) = sock.set_tos(IPTOS_LOWDELAY) {
+                debug!("Failed to set UDP IP_TOS lowdelay for {context}: {err}");
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if local.is_ipv6() {
+            set_linux_sockopt_i32(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IPV6,
+                libc::IPV6_TCLASS,
+                IPTOS_LOWDELAY as i32,
+                "IPV6_TCLASS",
+                context,
+            );
+        }
     }
 }
 
@@ -211,6 +325,83 @@ fn tune_linux_fast_open() {
         Err(err) => warn!(
             "TCP Fast Open could not be enabled automatically: {err}. Run as an account allowed to write {TCP_FASTOPEN}, or set it at the OS level."
         ),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_linux_sockopt_i32(
+    fd: i32,
+    level: libc::c_int,
+    optname: libc::c_int,
+    value: i32,
+    label: &str,
+    context: &str,
+) {
+    let val: libc::c_int = value;
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            optname,
+            &val as *const libc::c_int as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        debug!("Failed to set {label}={value} for {context}: {err}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn tune_linux_low_latency_sysctls() {
+    // Prevent cwnd collapse back to IW10 after short idle gaps (critical for high-RTT players).
+    write_sysctl_exact(TCP_SLOW_START_AFTER_IDLE, "0", "tcp_slow_start_after_idle");
+    // Enable PLPMTUD so players behind PPPoE/mobile/tunnel MTUs do not suffer blackhole stalls.
+    write_sysctl_exact(TCP_MTU_PROBING, "1", "tcp_mtu_probing");
+    // Ensure kernel socket buffer ceiling can honor 4 MiB UDP buffers instead of clamping to 212 KiB.
+    raise_sysctl_min(CORE_RMEM_MAX, 16 * 1024 * 1024, "net.core.rmem_max");
+    raise_sysctl_min(CORE_WMEM_MAX, 16 * 1024 * 1024, "net.core.wmem_max");
+    // Enlarge NIC receive backlog to absorb micro-bursts without dropping packets.
+    raise_sysctl_min(CORE_NETDEV_MAX_BACKLOG, 4096, "net.core.netdev_max_backlog");
+}
+
+#[cfg(target_os = "linux")]
+fn write_sysctl_exact(path: &str, desired: &str, name: &str) {
+    let current = match read_trimmed(path) {
+        Ok(value) => value,
+        Err(err) => {
+            debug!("Sysctl {name} tuning skipped: {err}");
+            return;
+        }
+    };
+    if current == desired {
+        return;
+    }
+    match fs::write(path, format!("{desired}\n")) {
+        Ok(()) => info!("Set Linux sysctl {name}={desired} (was {current})"),
+        Err(err) => debug!("Could not set Linux sysctl {name}={desired}: {err}"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn raise_sysctl_min(path: &str, min_value: u64, name: &str) {
+    let current = match read_trimmed(path) {
+        Ok(value) => value,
+        Err(err) => {
+            debug!("Sysctl {name} tuning skipped: {err}");
+            return;
+        }
+    };
+    let Ok(parsed) = current.parse::<u64>() else {
+        return;
+    };
+    if parsed >= min_value {
+        return;
+    }
+    match fs::write(path, format!("{min_value}\n")) {
+        Ok(()) => info!("Raised Linux sysctl {name}={min_value} (was {parsed})"),
+        Err(err) => debug!("Could not raise Linux sysctl {name}={min_value}: {err}"),
     }
 }
 
