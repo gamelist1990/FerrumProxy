@@ -166,7 +166,7 @@ async fn forward(
     // never a request that might have reached an origin.
     for target in mapping.origins() {
         let addr = SocketAddr::new(target.host.parse()?, target.tcp.context("origin TCP")?);
-        let Ok(socket) = connect_target(target, addr, runtime.timeouts.connect).await else {
+        let Ok(socket) = connect_target(target, addr, runtime.timeouts.connect, false).await else {
             continue;
         };
         notified
@@ -175,7 +175,7 @@ async fn forward(
         let activity = Arc::new(Notify::new());
         let mut io = OriginIo {
             activity: activity.clone(),
-            socket,
+            socket: socket.into_boxed(),
             metrics: runtime.metrics.clone(),
         };
         if mapping.send_proxy_v2 {
@@ -293,7 +293,7 @@ httpMappings:
             DdosGuardSettings::default(),
         ));
         let relay = tokio::spawn(handle_client(
-            Box::new(socket),
+            super::super::ProxyStream::Plain(socket),
             peer,
             Arc::new(rule),
             runtime.clone(),
@@ -401,7 +401,7 @@ httpMappings:
                 let (stream, peer) = proxy.accept().await?;
                 assert_eq!(peer, client.local_addr()?);
                 let task = tokio::spawn(handle_client(
-                    Box::new(stream),
+                    super::super::ProxyStream::Plain(stream),
                     peer,
                     rule.clone(),
                     runtime.clone(),

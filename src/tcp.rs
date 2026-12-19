@@ -1,11 +1,15 @@
+use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::task::{Context as TaskContext, Poll};
+use std::time::{Duration, Instant};
 
 #[allow(unused_imports)]
 use anyhow::{Context, Result};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{lookup_host, TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -21,19 +25,82 @@ use crate::http_rewrite::{
 };
 use crate::proxy_protocol::{build_proxy_v2_header, parse_proxy_chain};
 use crate::runtime::{AppRuntime, PerformanceMetrics};
-use crate::tcp_tuning::{apply_tcp_buffer_sizes, apply_tcp_keepalive, apply_tcp_nodelay};
+use crate::tcp_tuning::apply_tcp_low_latency;
+#[cfg(target_os = "linux")]
+use crate::tcp_tuning::{adapt_client_tcp_for_link_quality, rearm_tcp_quickack, LinkProfile};
 use crate::tls_config::{certificate_stamp, resolve_tls_acceptor};
 
 mod trusted_http;
 
 const INITIAL_CLIENT_DATA_TIMEOUT_MSG: &str = "timed out waiting for initial client data";
-// Keep reads large enough to consume the 1 MiB frames used by the upload path
-// without forcing the relay through dozens of Tokio read/write cycles.
-const BUFFER_SIZE: usize = 1024 * 1024;
+// Keep initial reads compact so thousands of idle/game connections do not pin
+// megabytes of heap memory (critical on low-RAM relay hosts).
+const INITIAL_READ_BUFFER_SIZE: usize = 16 * 1024;
+// 64 KiB for interactive game relays (Minecraft TCP): fits in CPU L2 cache,
+// avoids heap/swap thrashing, and prevents user-space bufferbloat.
+const GAME_RELAY_BUFFER_SIZE: usize = 64 * 1024;
+// 256 KiB for HTTP/bulk relays: high throughput without 3 MiB/connection RAM bloat.
+const HTTP_RELAY_BUFFER_SIZE: usize = 256 * 1024;
 
 trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T> AsyncStream for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 type BoxedStream = Box<dyn AsyncStream>;
+
+/// Avoids dynamic dispatch and `tokio::io::split` mutex overhead on plain TCP
+/// relays while still supporting TLS streams uniformly.
+enum ProxyStream {
+    Plain(TcpStream),
+    Tls(BoxedStream),
+}
+
+impl ProxyStream {
+    fn into_boxed(self) -> BoxedStream {
+        match self {
+            ProxyStream::Plain(s) => Box::new(s),
+            ProxyStream::Tls(s) => s,
+        }
+    }
+}
+
+impl AsyncRead for ProxyStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            ProxyStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            ProxyStream::Tls(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for ProxyStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            ProxyStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            ProxyStream::Tls(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            ProxyStream::Plain(s) => Pin::new(s).poll_flush(cx),
+            ProxyStream::Tls(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            ProxyStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            ProxyStream::Tls(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
 
 pub async fn start_tcp_proxy(
     rule: Arc<ListenerRule>,
@@ -83,21 +150,20 @@ pub async fn start_tcp_proxy(
                 continue;
             }
         };
-        apply_tcp_nodelay(&client, "tcp listener client");
-        apply_tcp_keepalive(&client, "tcp listener client");
-        apply_tcp_buffer_sizes(&client, "tcp listener client");
+        let interactive = rule.http_mappings.is_empty();
+        apply_tcp_low_latency(&client, interactive, "tcp listener client");
         let rule = Arc::clone(&rule);
         let runtime = Arc::clone(&runtime);
         let tls_acceptor = tls_acceptor.clone();
         tokio::spawn(async move {
             let _tcp_ddos_permit = tcp_ddos_permit;
-            let client: Result<BoxedStream> = match tls_acceptor {
+            let client: Result<ProxyStream> = match tls_acceptor {
                 Some(acceptor) => acceptor
                     .accept(client)
                     .await
-                    .map(|stream| Box::new(stream) as BoxedStream)
+                    .map(|stream| ProxyStream::Tls(Box::new(stream) as BoxedStream))
                     .map_err(Into::into),
-                None => Ok(Box::new(client) as BoxedStream),
+                None => Ok(ProxyStream::Plain(client)),
             };
             let result = match client {
                 Ok(client) => {
@@ -136,12 +202,12 @@ fn is_benign_disconnect(msg: &str) -> bool {
 }
 
 async fn handle_client(
-    mut client: BoxedStream,
+    mut client: ProxyStream,
     client_addr: SocketAddr,
     rule: Arc<ListenerRule>,
     runtime: Arc<AppRuntime>,
 ) -> Result<()> {
-    let mut first_buf = vec![0u8; BUFFER_SIZE];
+    let mut first_buf = vec![0u8; INITIAL_READ_BUFFER_SIZE];
     let first_len = timeout(
         runtime.timeouts.initial_client_data,
         client.read(&mut first_buf),
@@ -250,7 +316,15 @@ async fn handle_client(
             host_routing && parsed.payload_offset == 0 && !rule.haproxy,
             "trusted HTTP forwarding requires a direct transport peer and HTTP origin"
         );
-        return trusted_http::serve(client, first_buf, client_addr, &rule, mapping, &runtime).await;
+        return trusted_http::serve(
+            client.into_boxed(),
+            first_buf,
+            client_addr,
+            &rule,
+            mapping,
+            &runtime,
+        )
+        .await;
     }
     let mapped_targets = rule.http_targets_for_request(
         Protocol::Tcp,
@@ -262,6 +336,7 @@ async fn handle_client(
     } else {
         mapped_targets
     };
+    let interactive = rule.http_mappings.is_empty();
     let mut last_error = None;
 
     for target in targets {
@@ -283,21 +358,20 @@ async fn handle_client(
         );
         debug!("TCP connect {original_client} => {target_addr}");
 
-        match connect_target(&target, target_addr, runtime.timeouts.connect).await {
-            Ok(mut target_stream) => {
+        match connect_target(&target, target_addr, runtime.timeouts.connect, interactive).await {
+            Ok(target_stream) => {
                 let initial_payload = initial_payload.to_vec();
-
-                if rule.haproxy {
-                    let header = build_proxy_v2_header(
+                let proxy_header = if rule.haproxy {
+                    Some(build_proxy_v2_header(
                         original_client.ip(),
                         original_client.port(),
                         target_addr.ip(),
                         target_port,
                         false,
-                    );
-                    target_stream.write_all(&header).await?;
-                    runtime.metrics.tcp_client_to_target_bytes(header.len());
-                }
+                    ))
+                } else {
+                    None
+                };
 
                 maybe_notify_connect(&runtime, &rule, &target, original_client).await;
 
@@ -309,7 +383,9 @@ async fn handle_client(
                     target,
                     Arc::clone(&runtime),
                     forwarded_proto,
+                    proxy_header,
                     initial_payload,
+                    interactive,
                     if !rule.uses_raknet_udp() {
                         rule.nethernet_advertise_host
                             .zip(rule.nethernet_advertise_port.or(rule.udp))
@@ -330,6 +406,9 @@ async fn handle_client(
 }
 
 async fn resolve_target_addr(host: &str, port: u16) -> Result<SocketAddr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
     let mut addrs = lookup_host((host, port))
         .await
         .with_context(|| format!("failed to resolve {host}:{port}"))?;
@@ -340,24 +419,70 @@ async fn resolve_target_addr(host: &str, port: u16) -> Result<SocketAddr> {
 
 #[allow(clippy::too_many_arguments)]
 async fn copy_bidirectional(
-    client: BoxedStream,
-    target: BoxedStream,
+    client: ProxyStream,
+    target: ProxyStream,
     client_addr: SocketAddr,
     target_addr: SocketAddr,
     target_config: ProxyTarget,
     runtime: Arc<AppRuntime>,
     forwarded_proto: &'static str,
+    proxy_header: Option<Vec<u8>>,
     initial_client_payload: Vec<u8>,
+    interactive: bool,
     advertise: Option<(std::net::IpAddr, u16)>,
     diagnostics: bool,
 ) -> Result<()> {
-    let (client_read, client_write) = tokio::io::split(client);
-    let (target_read, target_write) = tokio::io::split(target);
-
     let rewrite_signaling = advertise.is_some()
         && http_request_path(&initial_client_payload)
             .is_some_and(|p| p == "/v1/join" || p.starts_with("/v1/join/"));
     let signaling = rewrite_signaling || (diagnostics && target_config.url_protocol.is_none());
+    let buf_size = if interactive && target_config.url_protocol.is_none() {
+        GAME_RELAY_BUFFER_SIZE
+    } else {
+        HTTP_RELAY_BUFFER_SIZE
+    };
+
+    // Lock-free plain TCP fast path: uses `TcpStream::into_split()` (zero
+    // Mutex contention, zero dynamic dispatch), coalesces PROXY v2 header +
+    // initial payload into a single TCP segment, and re-arms Linux TCP_QUICKACK.
+    let (client, mut target) = match (client, target) {
+        (ProxyStream::Plain(client_tcp), ProxyStream::Plain(target_tcp))
+            if !signaling && target_config.url_protocol.is_none() =>
+        {
+            let (client_read, client_write) = client_tcp.into_split();
+            let (target_read, target_write) = target_tcp.into_split();
+            let c2t = tokio::spawn(pump_tcp_fast(
+                client_read,
+                target_write,
+                proxy_header,
+                initial_client_payload,
+                runtime.metrics.clone(),
+                Direction::ClientToTarget,
+                buf_size,
+            ));
+            let t2c = tokio::spawn(pump_tcp_fast(
+                target_read,
+                client_write,
+                None,
+                Vec::new(),
+                runtime.metrics.clone(),
+                Direction::TargetToClient,
+                buf_size,
+            ));
+            let (sent, recv) = run_relay(c2t, t2c).await?;
+            debug!("TCP closed {client_addr} => {target_addr} sent={sent} recv={recv}");
+            return Ok(());
+        }
+        other => other,
+    };
+
+    if let Some(header) = proxy_header {
+        target.write_all(&header).await?;
+        runtime.metrics.tcp_client_to_target_bytes(header.len());
+    }
+
+    let (client_read, client_write) = tokio::io::split(client.into_boxed());
+    let (target_read, target_write) = tokio::io::split(target.into_boxed());
     let context = crate::nethernet_diagnostics::Context {
         client: client_addr,
         backend: target_addr,
@@ -446,7 +571,7 @@ async fn copy_bidirectional(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Direction {
     ClientToTarget,
     TargetToClient,
@@ -457,6 +582,206 @@ fn record_bytes(metrics: &PerformanceMetrics, direction: Direction, bytes: usize
         Direction::ClientToTarget => metrics.tcp_client_to_target_bytes(bytes),
         Direction::TargetToClient => metrics.tcp_target_to_client_bytes(bytes),
     }
+}
+
+#[cfg(target_os = "linux")]
+struct PipeGuard {
+    read_fd: i32,
+    write_fd: i32,
+}
+
+#[cfg(target_os = "linux")]
+impl PipeGuard {
+    fn new(pipe_size: usize) -> io::Result<Self> {
+        let mut fds = [0i32; 2];
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let guard = Self {
+            read_fd: fds[0],
+            write_fd: fds[1],
+        };
+        let _ = unsafe { libc::fcntl(guard.write_fd, libc::F_SETPIPE_SZ, pipe_size as libc::c_int) };
+        Ok(guard)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PipeGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.read_fd);
+            libc::close(self.write_fd);
+        }
+    }
+}
+
+/// Zero-copy kernel-space TCP relay using Linux `splice(2)`.
+/// Moves sk_buff page references between sockets without copying bytes into userspace.
+#[cfg(target_os = "linux")]
+async fn splice_loop(
+    reader: &OwnedReadHalf,
+    writer: &OwnedWriteHalf,
+    metrics: &PerformanceMetrics,
+    direction: Direction,
+    buf_size: usize,
+) -> io::Result<Option<u64>> {
+    use std::os::fd::AsRawFd;
+    use tokio::io::Interest;
+
+    let pipe = match PipeGuard::new(buf_size) {
+        Ok(p) => p,
+        Err(_) => return Ok(None),
+    };
+    let reader_fd = reader.as_ref().as_raw_fd();
+    let writer_fd = writer.as_ref().as_raw_fd();
+    let flags = libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK;
+    let adapt_client_link =
+        direction == Direction::TargetToClient && buf_size == GAME_RELAY_BUFFER_SIZE;
+    let mut link_profile = LinkProfile::Fast;
+    let mut last_link_check = Instant::now();
+    let mut total = 0u64;
+
+    loop {
+        if adapt_client_link && last_link_check.elapsed() >= Duration::from_secs(2) {
+            link_profile = adapt_client_tcp_for_link_quality(writer_fd, link_profile);
+            last_link_check = Instant::now();
+        }
+        reader.readable().await?;
+        let n = match reader.as_ref().try_io(Interest::READABLE, || {
+            let rc = unsafe {
+                libc::splice(
+                    reader_fd,
+                    std::ptr::null_mut(),
+                    pipe.write_fd,
+                    std::ptr::null_mut(),
+                    buf_size,
+                    flags,
+                )
+            };
+            if rc < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(rc as usize)
+            }
+        }) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::EINVAL) | Some(libc::ENOSYS)
+                ) && total == 0 =>
+            {
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+
+        rearm_tcp_quickack(reader_fd);
+
+        let mut remaining = n;
+        while remaining > 0 {
+            writer.writable().await?;
+            let written = match writer.as_ref().try_io(Interest::WRITABLE, || {
+                let rc = unsafe {
+                    libc::splice(
+                        pipe.read_fd,
+                        std::ptr::null_mut(),
+                        writer_fd,
+                        std::ptr::null_mut(),
+                        remaining,
+                        flags,
+                    )
+                };
+                if rc < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(rc as usize)
+                }
+            }) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "zero-byte splice write to peer socket",
+                    ));
+                }
+                Ok(w) => w,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
+
+            remaining -= written;
+            record_bytes(metrics, direction, written);
+            total += written as u64;
+        }
+    }
+
+    Ok(Some(total))
+}
+
+async fn pump_tcp_fast(
+    mut reader: OwnedReadHalf,
+    mut writer: OwnedWriteHalf,
+    proxy_header: Option<Vec<u8>>,
+    initial: Vec<u8>,
+    metrics: PerformanceMetrics,
+    direction: Direction,
+    buf_size: usize,
+) -> io::Result<u64> {
+    #[cfg(target_os = "linux")]
+    use std::os::fd::AsRawFd;
+
+    let mut total = 0u64;
+
+    match (proxy_header, initial.is_empty()) {
+        (Some(mut hdr), false) => {
+            hdr.extend_from_slice(&initial);
+            writer.write_all(&hdr).await?;
+            record_bytes(&metrics, direction, hdr.len());
+            total += hdr.len() as u64;
+        }
+        (Some(hdr), true) => {
+            writer.write_all(&hdr).await?;
+            record_bytes(&metrics, direction, hdr.len());
+            total += hdr.len() as u64;
+        }
+        (None, false) => {
+            writer.write_all(&initial).await?;
+            record_bytes(&metrics, direction, initial.len());
+            total += initial.len() as u64;
+        }
+        (None, true) => {}
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(spliced) = splice_loop(&reader, &writer, &metrics, direction, buf_size).await? {
+            total += spliced;
+            let _ = writer.shutdown().await;
+            return Ok(total);
+        }
+    }
+
+    let mut buf = vec![0u8; buf_size];
+    loop {
+        let len = reader.read(&mut buf).await?;
+        if len == 0 {
+            break;
+        }
+        #[cfg(target_os = "linux")]
+        rearm_tcp_quickack(reader.as_ref().as_raw_fd());
+        writer.write_all(&buf[..len]).await?;
+        record_bytes(&metrics, direction, len);
+        total += len as u64;
+    }
+
+    let _ = writer.shutdown().await;
+    Ok(total)
 }
 
 async fn pump<R, W>(
@@ -478,7 +803,7 @@ where
         total += initial.len() as u64;
     }
 
-    let mut buf = vec![0u8; BUFFER_SIZE];
+    let mut buf = vec![0u8; HTTP_RELAY_BUFFER_SIZE];
     loop {
         let len = reader.read(&mut buf).await?;
         if len == 0 {
@@ -558,7 +883,7 @@ fn spawn_rewrite_relay(
 
     let client_to_target = tokio::spawn(async move {
         let mut total = 0u64;
-        let mut buf = vec![0u8; BUFFER_SIZE];
+        let mut buf = vec![0u8; HTTP_RELAY_BUFFER_SIZE];
         let mut awaiting_initial_http_header = request_target_config.url_protocol.is_some();
         let mut pending_initial_http = Vec::new();
 
@@ -630,7 +955,7 @@ fn spawn_rewrite_relay(
         let mut total = 0u64;
         let mut response_head_handled = response_target_config.url_protocol.is_none();
         let mut pending = Vec::new();
-        let mut buf = vec![0u8; BUFFER_SIZE];
+        let mut buf = vec![0u8; HTTP_RELAY_BUFFER_SIZE];
 
         loop {
             let len = target_read.read(&mut buf).await?;
@@ -670,32 +995,126 @@ fn spawn_rewrite_relay(
     (client_to_target, target_to_client)
 }
 
-async fn connect_target(
-    target: &ProxyTarget,
-    target_addr: SocketAddr,
-    connect_timeout: Duration,
-) -> Result<BoxedStream> {
-    let tcp = timeout(connect_timeout, TcpStream::connect(target_addr)).await??;
-    apply_tcp_nodelay(&tcp, "tcp target");
-    apply_tcp_keepalive(&tcp, "tcp target");
-    apply_tcp_buffer_sizes(&tcp, "tcp target");
-
-    if target.url_protocol.as_deref() == Some("https") {
+fn cached_https_connector() -> Result<TlsConnector> {
+    static CONNECTOR: OnceLock<Result<TlsConnector, String>> = OnceLock::new();
+    match CONNECTOR.get_or_init(|| {
         let mut roots = RootCertStore::empty();
         let certs = rustls_native_certs::load_native_certs();
         for cert in certs.certs {
-            roots.add(cert)?;
+            roots.add(cert).map_err(|e| e.to_string())?;
         }
         let mut config = ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let connector = TlsConnector::from(Arc::new(config));
+        Ok(TlsConnector::from(Arc::new(config)))
+    }) {
+        Ok(connector) => Ok(connector.clone()),
+        Err(msg) => Err(anyhow::anyhow!(
+            "failed to initialize HTTPS TLS connector: {msg}"
+        )),
+    }
+}
+
+const WARM_POOL_TTL: Duration = Duration::from_secs(5);
+const WARM_POOL_MAX_PER_ADDR: usize = 2;
+
+/// Reactive upstream TCP pre-connect pool for interactive game backends.
+/// Eliminates the 1-RTT backend TCP 3-way handshake on active player joins
+/// without generating background traffic when the server is idle.
+struct WarmTcpPool {
+    idle: StdMutex<HashMap<SocketAddr, Vec<(TcpStream, Instant)>>>,
+}
+
+impl WarmTcpPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<WarmTcpPool> = OnceLock::new();
+        POOL.get_or_init(|| WarmTcpPool {
+            idle: StdMutex::new(HashMap::new()),
+        })
+    }
+
+    fn take(&self, addr: SocketAddr) -> Option<TcpStream> {
+        let now = Instant::now();
+        let mut guard = self.idle.lock().unwrap();
+        let list = guard.get_mut(&addr)?;
+        while let Some((stream, created_at)) = list.pop() {
+            if now.duration_since(created_at) >= WARM_POOL_TTL {
+                continue;
+            }
+            // Verify socket is still open and has no unexpected unread bytes.
+            let mut probe = [0u8; 1];
+            match stream.try_read(&mut probe) {
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Some(stream),
+                _ => continue,
+            }
+        }
+        None
+    }
+
+    fn put(&self, addr: SocketAddr, stream: TcpStream) {
+        let now = Instant::now();
+        let mut guard = self.idle.lock().unwrap();
+        let list = guard.entry(addr).or_default();
+        list.retain(|(_, ts)| now.duration_since(*ts) < WARM_POOL_TTL);
+        if list.len() < WARM_POOL_MAX_PER_ADDR {
+            list.push((stream, now));
+        }
+    }
+
+    fn spawn_replenish(&self, addr: SocketAddr, connect_timeout: Duration, interactive: bool) {
+        let need_more = {
+            let now = Instant::now();
+            let mut guard = self.idle.lock().unwrap();
+            let list = guard.entry(addr).or_default();
+            list.retain(|(_, ts)| now.duration_since(*ts) < WARM_POOL_TTL);
+            list.len() < WARM_POOL_MAX_PER_ADDR
+        };
+        if !need_more {
+            return;
+        }
+        tokio::spawn(async move {
+            if let Ok(Ok(tcp)) = timeout(connect_timeout, TcpStream::connect(addr)).await {
+                apply_tcp_low_latency(&tcp, interactive, "tcp target warm");
+                WarmTcpPool::global().put(addr, tcp);
+            }
+        });
+    }
+}
+
+async fn connect_target(
+    target: &ProxyTarget,
+    target_addr: SocketAddr,
+    connect_timeout: Duration,
+    interactive: bool,
+) -> Result<ProxyStream> {
+    let use_warm_pool =
+        interactive && target.url_protocol.is_none() && !target_addr.ip().is_loopback();
+    let tcp = if use_warm_pool {
+        let pool = WarmTcpPool::global();
+        let stream = match pool.take(target_addr) {
+            Some(warm) => warm,
+            None => {
+                let fresh = timeout(connect_timeout, TcpStream::connect(target_addr)).await??;
+                apply_tcp_low_latency(&fresh, interactive, "tcp target");
+                fresh
+            }
+        };
+        pool.spawn_replenish(target_addr, connect_timeout, interactive);
+        stream
+    } else {
+        let fresh = timeout(connect_timeout, TcpStream::connect(target_addr)).await??;
+        apply_tcp_low_latency(&fresh, interactive, "tcp target");
+        fresh
+    };
+
+    if target.url_protocol.as_deref() == Some("https") {
+        let connector = cached_https_connector()?;
         let server_name = ServerName::try_from(target.host.clone())?;
         let stream = connector.connect(server_name, tcp).await?;
-        Ok(Box::new(stream) as BoxedStream)
+        Ok(ProxyStream::Tls(Box::new(stream) as BoxedStream))
     } else {
-        Ok(Box::new(tcp) as BoxedStream)
+        Ok(ProxyStream::Plain(tcp))
     }
 }
 
@@ -775,7 +1194,7 @@ mod tests {
         });
         let (mut client, proxy) = tokio::io::duplex(1024);
         let task = tokio::spawn(handle_client(
-            Box::new(proxy),
+            ProxyStream::Tls(Box::new(proxy)),
             "203.0.113.42:1234".parse().unwrap(),
             Arc::new(rule.clone()),
             Arc::new(AppRuntime::new(
@@ -802,7 +1221,7 @@ mod tests {
         upstream.await.unwrap();
         let (mut client, proxy) = tokio::io::duplex(1024);
         let task = tokio::spawn(handle_client(
-            Box::new(proxy),
+            ProxyStream::Tls(Box::new(proxy)),
             "203.0.113.42:1234".parse().unwrap(),
             Arc::new(rule),
             Arc::new(AppRuntime::new(
@@ -854,7 +1273,7 @@ mod tests {
                 let rule: ListenerRule = serde_yaml::from_str(&format!("tcp: 19132\nudp: 19132\nbedrockTransport: nethernet\nnethernetDiagnostics: {diagnostics}\nnethernetAdvertiseHost: {}\ntarget:\n  host: 127.0.0.1\n  tcp: {port}\n  udp: 19132\n", if correction { "132.145.118.98" } else { "null" })).unwrap();
                 let (mut client, proxy) = tokio::io::duplex(1024);
                 let task = tokio::spawn(handle_client(
-                    Box::new(proxy),
+                    ProxyStream::Tls(Box::new(proxy)),
                     "203.0.113.42:1234".parse().unwrap(),
                     Arc::new(rule),
                     Arc::new(AppRuntime::new(
@@ -917,7 +1336,7 @@ mod tests {
             DdosGuardSettings::default(),
         ));
         let task = tokio::spawn(handle_client(
-            Box::new(proxy),
+            ProxyStream::Tls(Box::new(proxy)),
             "203.0.113.42:45678".parse().unwrap(),
             Arc::new(rule),
             runtime,
@@ -963,5 +1382,127 @@ mod tests {
             assert_eq!(matched.len(), usize::from(use_rest_api));
             std::fs::remove_dir_all(directory).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn plain_tcp_fast_path_coalesces_proxy_v2_and_relays_bidirectionally() {
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_port = backend.local_addr().unwrap().port();
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+
+        let rule: ListenerRule = serde_yaml::from_str(&format!(
+            "bind: 127.0.0.1\ntcp: {}\nhaproxy: true\ntarget:\n  host: 127.0.0.1\n  tcp: {}\n",
+            proxy_addr.port(),
+            backend_port
+        ))
+        .unwrap();
+        let runtime = Arc::new(AppRuntime::new(
+            false,
+            false,
+            vec![],
+            DdosGuardSettings::default(),
+        ));
+
+        let upstream = tokio::spawn(async move {
+            let (mut stream, _) = backend.accept().await.unwrap();
+            let mut buf = vec![0u8; 256];
+            let n = stream.read(&mut buf).await.unwrap();
+            let parsed = parse_proxy_chain(&buf[..n]).unwrap();
+            assert_eq!(parsed.headers.len(), 1);
+            assert_eq!(&buf[parsed.payload_offset..n], b"mc-handshake");
+            stream.write_all(b"mc-status-ok").await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+
+        let relay = tokio::spawn(async move {
+            let (stream, peer) = proxy_listener.accept().await.unwrap();
+            handle_client(ProxyStream::Plain(stream), peer, Arc::new(rule), runtime)
+                .await
+                .unwrap();
+        });
+
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        client.write_all(b"mc-handshake").await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(resp, b"mc-status-ok");
+
+        upstream.await.unwrap();
+        relay.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn splice_fast_path_streams_large_payload_and_warm_pool_reuses_live_socket() {
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = backend.local_addr().unwrap();
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+
+        let rule: ListenerRule = serde_yaml::from_str(&format!(
+            "bind: 127.0.0.1\ntcp: {}\ntarget:\n  host: 127.0.0.1\n  tcp: {}\n",
+            proxy_addr.port(),
+            backend_addr.port()
+        ))
+        .unwrap();
+        let runtime = Arc::new(AppRuntime::new(
+            false,
+            false,
+            vec![],
+            DdosGuardSettings::default(),
+        ));
+
+        let payload: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
+        let expected_len = payload.len();
+
+        let upstream = tokio::spawn(async move {
+            let (mut stream, _) = backend.accept().await.unwrap();
+            let mut received = Vec::with_capacity(expected_len);
+            stream.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received.len(), expected_len);
+            stream.write_all(&received).await.unwrap();
+            stream.shutdown().await.unwrap();
+        });
+
+        let relay = tokio::spawn(async move {
+            let (stream, peer) = proxy_listener.accept().await.unwrap();
+            handle_client(ProxyStream::Plain(stream), peer, Arc::new(rule), runtime)
+                .await
+                .unwrap();
+        });
+
+        let mut client = TcpStream::connect(proxy_addr).await.unwrap();
+        client.write_all(&payload).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut echoed = Vec::with_capacity(expected_len);
+        client.read_to_end(&mut echoed).await.unwrap();
+        assert_eq!(echoed, payload);
+
+        upstream.await.unwrap();
+        relay.await.unwrap();
+
+        // Verify WarmTcpPool hands back a live socket and discards a closed one.
+        let pool_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pool_addr = pool_listener.local_addr().unwrap();
+        let pool = WarmTcpPool {
+            idle: StdMutex::new(HashMap::new()),
+        };
+        let accept_task = tokio::spawn(async move {
+            let (s1, _) = pool_listener.accept().await.unwrap();
+            let (s2, _) = pool_listener.accept().await.unwrap();
+            drop(s2); // close second socket immediately
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(s1);
+        });
+        let c1 = TcpStream::connect(pool_addr).await.unwrap();
+        let c2 = TcpStream::connect(pool_addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        pool.put(pool_addr, c1);
+        pool.put(pool_addr, c2); // LIFO: c2 is closed, should be skipped, c1 returned
+        let taken = pool.take(pool_addr);
+        assert!(taken.is_some());
+        assert!(pool.take(pool_addr).is_none());
+        accept_task.await.unwrap();
     }
 }
