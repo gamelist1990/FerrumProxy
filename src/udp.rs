@@ -487,10 +487,12 @@ async fn handle_datagram(
         return Ok(());
     }
 
-    if let Err(reason) = runtime
-        .ddos_guard
-        .udp_datagram_allowed(original_client.ip(), payload.len())
-    {
+    let has_active_session = sessions.lock().unwrap().contains_key(&peer);
+    if let Err(reason) = runtime.ddos_guard.udp_datagram_allowed_for_session(
+        original_client.ip(),
+        payload.len(),
+        has_active_session,
+    ) {
         debug!(
             "DDoS guard dropped UDP datagram from {original_client} via {peer}: {}",
             reason.as_str()
@@ -722,6 +724,169 @@ async fn close_session(sessions: &SessionMap, runtime: &AppRuntime, peer: Socket
     }
 }
 
+fn is_transient_udp_error(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+
+    if matches!(
+        err.kind(),
+        ErrorKind::WouldBlock
+            | ErrorKind::Interrupted
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::BrokenPipe
+            | ErrorKind::HostUnreachable
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::NetworkDown
+    ) {
+        return true;
+    }
+
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        return matches!(
+            code,
+            libc::EMSGSIZE
+                | libc::ENOBUFS
+                | libc::ENOMEM
+                | libc::EAGAIN
+                | libc::EINTR
+                | libc::ECONNREFUSED
+                | libc::EHOSTUNREACH
+                | libc::ENETUNREACH
+                | libc::ENETDOWN
+                | libc::EPIPE
+        );
+    }
+
+    false
+}
+
+async fn forward_backend_datagram(
+    raw: &[u8],
+    backend_addr: SocketAddr,
+    session: &Arc<UdpSession>,
+    server: &Arc<UdpSocket>,
+    rule: &Arc<ListenerRule>,
+    runtime: &Arc<AppRuntime>,
+    shared_pong: &SharedPongCache,
+    peer: SocketAddr,
+) -> bool {
+    // P99 最適化: バックエンド応答パスもファストパス化。
+    // 通常のゲームパケットは PROXY ヘッダを持たず、Pong 書換も
+    // 発生しないので、その場合は借用スライスのまま直接転送する。
+    let stripped: &[u8] = if rule.uses_raknet_udp()
+        && raw.len() >= 12
+        && &raw[..12] == b"\r\n\r\n\0\r\nQUIT\n"
+    {
+        match parse_proxy_chain(raw) {
+            Ok(parsed) if !parsed.headers.is_empty() => &raw[parsed.payload_offset..],
+            _ => raw,
+        }
+    } else {
+        raw
+    };
+
+    let is_pong = rule.uses_raknet_udp() && matches!(stripped.first(), Some(&0x1c));
+    let response_owned: Option<Vec<u8>> = if is_pong {
+        let mut buf_out: Vec<u8> = stripped.to_vec();
+
+        if rule.rewrite_bedrock_pong_ports {
+            let before_rewrite = describe_unconnected_pong(&buf_out);
+            if let Some(rewritten) =
+                rewrite_unconnected_pong_ports(&buf_out, rule.udp.unwrap_or_default())
+            {
+                if let Some(before_rewrite) = before_rewrite {
+                    let after_rewrite = describe_unconnected_pong(&rewritten)
+                        .unwrap_or_else(|| format!("len={}", rewritten.len()));
+                    debug!(
+                        "Rewrote Bedrock pong ports for {peer}: before {before_rewrite}; after {after_rewrite}"
+                    );
+                }
+                buf_out = rewritten;
+            } else if let Some(description) = before_rewrite {
+                debug!("Bedrock pong did not need port rewrite for {peer}: {description}");
+            }
+        }
+
+        if let Some(normalized) = normalize_unconnected_pong_motd(&buf_out) {
+            if tracing::enabled!(tracing::Level::DEBUG) {
+                let before = describe_unconnected_pong(&buf_out)
+                    .unwrap_or_else(|| format!("len={}", buf_out.len()));
+                let after = describe_unconnected_pong(&normalized)
+                    .unwrap_or_else(|| format!("len={}", normalized.len()));
+                debug!(
+                    "Normalized Bedrock pong MOTD for {peer}: before {before}; after {after}"
+                );
+            }
+            buf_out = normalized;
+        }
+
+        if is_unconnected_pong(&buf_out) {
+            if tracing::enabled!(tracing::Level::DEBUG) {
+                if let Some(description) = describe_unconnected_pong(&buf_out) {
+                    debug!(
+                        "Bedrock pong from backend {backend_addr} to {peer}: {description}"
+                    );
+                }
+            }
+            *shared_pong.lock().unwrap() = Some(CachedPong {
+                payload: buf_out.clone(),
+                updated_at: Instant::now(),
+            });
+        }
+        Some(buf_out)
+    } else {
+        if rule.uses_raknet_udp() && tracing::enabled!(tracing::Level::DEBUG) {
+            if let Some(description) = describe_raknet_packet(stripped) {
+                debug!("RakNet backend packet from {backend_addr} to {peer}: {description}");
+            }
+        }
+        None
+    };
+
+    let out: &[u8] = response_owned.as_deref().unwrap_or(stripped);
+
+    if rule.uses_raknet_udp() {
+        session.record_raknet_stage(
+            peer,
+            "server->client",
+            out,
+            Some(if response_owned.is_some() {
+                "backend-rewritten"
+            } else {
+                "backend"
+            }),
+        );
+    }
+
+    // Fast-path non-blocking send avoids an async poll/wakeup when kernel TX queue has room.
+    let send_res = match server.try_send_to(out, peer) {
+        Ok(n) => Ok(n),
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            server.send_to(out, peer).await
+        }
+        Err(err) => Err(err),
+    };
+    if let Err(err) = send_res {
+        if is_transient_udp_error(&err) {
+            debug!("Transient UDP send error to {peer} (keeping session alive): {err}");
+            return true;
+        }
+        error!("UDP response send to {peer} failed: {err}");
+        return false;
+    }
+
+    runtime.metrics.udp_target_to_client_bytes(out.len());
+    if rule.nethernet_diagnostics && !rule.uses_raknet_udp() {
+        session.diagnose(peer, backend_addr, out, true);
+    }
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        debug!("UDP {backend_addr} -> {peer} {}B", out.len());
+    }
+    session.touch();
+    true
+}
+
 fn spawn_backend_recv(
     session: Arc<UdpSession>,
     server: Arc<UdpSocket>,
@@ -731,142 +896,90 @@ fn spawn_backend_recv(
     shared_pong: SharedPongCache,
     peer: SocketAddr,
 ) -> JoinHandle<()> {
-    // ICE keepalives can be farther apart than RakNet traffic. Keep the NAT-like
-    // upstream socket alive through a quiet WebRTC connection; preserve longer
-    // configured timeouts (e.g. the high-latency preset).
+    // ICE/NetherNet keepalives and mobile background pauses can span longer than RakNet
+    // intervals. Keep the NAT-like upstream socket alive for at least 120s so transient
+    // client stalls never evict the relay mapping before Geyser KeepAlive recovers.
     let idle_budget = if rule.uses_raknet_udp() {
         runtime.timeouts.udp_session_idle
     } else {
         runtime
             .timeouts
             .udp_session_idle
-            .max(std::time::Duration::from_secs(60))
+            .max(std::time::Duration::from_secs(120))
     };
-    let poll_interval = std::time::Duration::from_secs(1);
     tokio::spawn(async move {
+        const BURST_DRAIN_MAX: usize = 32;
         let mut buf = vec![0u8; MAX_DATAGRAM_SIZE];
-        loop {
-            match timeout(poll_interval, session.socket.recv_from(&mut buf)).await {
-                Ok(Ok((len, backend_addr))) => {
-                    // P99 最適化: バックエンド応答パスもファストパス化。
-                    // 通常のゲームパケットは PROXY ヘッダを持たず、Pong 書換も
-                    // 発生しないので、その場合は借用スライスのまま直接転送する。
-                    let raw = &buf[..len];
+        let mut idle_tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        idle_tick.tick().await;
 
-                    // 1) PROXY v2 ヘッダは 12 バイトシグネチャで判定 (parse_proxy_chain は Zone 判定が重い)。
-                    let stripped: &[u8] = if rule.uses_raknet_udp()
-                        && raw.len() >= 12
-                        && &raw[..12] == b"\r\n\r\n\0\r\nQUIT\n"
-                    {
-                        match parse_proxy_chain(raw) {
-                            Ok(parsed) if !parsed.headers.is_empty() => {
-                                &raw[parsed.payload_offset..]
+        'recv_loop: loop {
+            tokio::select! {
+                biased;
+                res = session.socket.recv_from(&mut buf) => {
+                    match res {
+                        Ok((len, backend_addr)) => {
+                            if !forward_backend_datagram(
+                                &buf[..len],
+                                backend_addr,
+                                &session,
+                                &server,
+                                &rule,
+                                &runtime,
+                                &shared_pong,
+                                peer,
+                            )
+                            .await
+                            {
+                                break 'recv_loop;
                             }
-                            _ => raw,
-                        }
-                    } else {
-                        raw
-                    };
-
-                    // 2) Pong 判定/書換は Pong opcode (0x1c) の場合だけ行う。
-                    //    通常フレームでは owned Vec を確保しない。
-                    let is_pong = rule.uses_raknet_udp() && matches!(stripped.first(), Some(&0x1c));
-                    let response_owned: Option<Vec<u8>> = if is_pong {
-                        let mut buf_out: Vec<u8> = stripped.to_vec();
-
-                        if rule.rewrite_bedrock_pong_ports {
-                            let before_rewrite = describe_unconnected_pong(&buf_out);
-                            if let Some(rewritten) = rewrite_unconnected_pong_ports(
-                                &buf_out,
-                                rule.udp.unwrap_or_default(),
-                            ) {
-                                if let Some(before_rewrite) = before_rewrite {
-                                    let after_rewrite = describe_unconnected_pong(&rewritten)
-                                        .unwrap_or_else(|| format!("len={}", rewritten.len()));
-                                    debug!(
-                                        "Rewrote Bedrock pong ports for {peer}: before {before_rewrite}; after {after_rewrite}"
-                                    );
-                                }
-                                buf_out = rewritten;
-                            } else if let Some(description) = before_rewrite {
-                                debug!(
-                                    "Bedrock pong did not need port rewrite for {peer}: {description}"
-                                );
-                            }
-                        }
-
-                        if let Some(normalized) = normalize_unconnected_pong_motd(&buf_out) {
-                            if tracing::enabled!(tracing::Level::DEBUG) {
-                                let before = describe_unconnected_pong(&buf_out)
-                                    .unwrap_or_else(|| format!("len={}", buf_out.len()));
-                                let after = describe_unconnected_pong(&normalized)
-                                    .unwrap_or_else(|| format!("len={}", normalized.len()));
-                                debug!(
-                                    "Normalized Bedrock pong MOTD for {peer}: before {before}; after {after}"
-                                );
-                            }
-                            buf_out = normalized;
-                        }
-
-                        if is_unconnected_pong(&buf_out) {
-                            if tracing::enabled!(tracing::Level::DEBUG) {
-                                if let Some(description) = describe_unconnected_pong(&buf_out) {
-                                    debug!(
-                                        "Bedrock pong from backend {backend_addr} to {peer}: {description}"
-                                    );
+                            // Drain any already-queued backend packets in one wake-up so tiny
+                            // NetworkStackLatency/KeepAlive replies are never delayed behind
+                            // chunk packets waiting for another Tokio scheduler turn.
+                            for _ in 0..BURST_DRAIN_MAX {
+                                match session.socket.try_recv_from(&mut buf) {
+                                    Ok((n, addr)) => {
+                                        if !forward_backend_datagram(
+                                            &buf[..n],
+                                            addr,
+                                            &session,
+                                            &server,
+                                            &rule,
+                                            &runtime,
+                                            &shared_pong,
+                                            peer,
+                                        )
+                                        .await
+                                        {
+                                            break 'recv_loop;
+                                        }
+                                    }
+                                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                                        break;
+                                    }
+                                    Err(err) if is_transient_udp_error(&err) => {
+                                        debug!("Transient UDP backend recv error for {peer}: {err}");
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        error!("UDP backend socket for {peer} failed: {err}");
+                                        break 'recv_loop;
+                                    }
                                 }
                             }
-                            *shared_pong.lock().unwrap() = Some(CachedPong {
-                                payload: buf_out.clone(),
-                                updated_at: Instant::now(),
-                            });
                         }
-                        Some(buf_out)
-                    } else {
-                        if rule.uses_raknet_udp() && tracing::enabled!(tracing::Level::DEBUG) {
-                            if let Some(description) = describe_raknet_packet(stripped) {
-                                debug!(
-                                    "RakNet backend packet from {backend_addr} to {peer}: {description}"
-                                );
-                            }
+                        Err(err) if is_transient_udp_error(&err) => {
+                            debug!("Transient UDP backend socket error for {peer} (keeping session alive): {err}");
+                            continue;
                         }
-                        None
-                    };
-
-                    let out: &[u8] = response_owned.as_deref().unwrap_or(stripped);
-
-                    if rule.uses_raknet_udp() {
-                        session.record_raknet_stage(
-                            peer,
-                            "server->client",
-                            out,
-                            Some(if response_owned.is_some() {
-                                "backend-rewritten"
-                            } else {
-                                "backend"
-                            }),
-                        );
+                        Err(err) => {
+                            error!("UDP backend socket for {peer} failed: {err}");
+                            break 'recv_loop;
+                        }
                     }
-
-                    if let Err(err) = server.send_to(out, peer).await {
-                        error!("UDP response send to {peer} failed: {err}");
-                        break;
-                    }
-                    runtime.metrics.udp_target_to_client_bytes(out.len());
-                    if rule.nethernet_diagnostics && !rule.uses_raknet_udp() {
-                        session.diagnose(peer, backend_addr, out, true);
-                    }
-                    if tracing::enabled!(tracing::Level::DEBUG) {
-                        debug!("UDP {backend_addr} -> {peer} {}B", out.len());
-                    }
-
-                    session.touch();
                 }
-                Ok(Err(err)) => {
-                    error!("UDP backend socket for {peer} failed: {err}");
-                    break;
-                }
-                Err(_) => {
+                _ = idle_tick.tick() => {
                     let idle_ms = session.ms_since_last_activity();
                     if idle_ms >= idle_budget.as_millis() as u64 {
                         if rule.nethernet_diagnostics && !rule.uses_raknet_udp() {
@@ -888,7 +1001,7 @@ fn spawn_backend_recv(
                             idle_budget.as_millis()
                         );
                         maybe_notify_disconnect(&runtime, &rule, peer).await;
-                        break;
+                        break 'recv_loop;
                     }
                 }
             }
@@ -1312,5 +1425,33 @@ mod tests {
         }
         close_session(&sessions, &runtime, peer).await;
         Ok(())
+    }
+
+    #[test]
+    fn transient_udp_errors_are_classified_without_killing_sessions() {
+        use std::io::{Error, ErrorKind};
+
+        assert!(is_transient_udp_error(&Error::from(ErrorKind::WouldBlock)));
+        assert!(is_transient_udp_error(&Error::from(
+            ErrorKind::ConnectionRefused
+        )));
+        assert!(is_transient_udp_error(&Error::from(
+            ErrorKind::HostUnreachable
+        )));
+        assert!(is_transient_udp_error(&Error::from(
+            ErrorKind::NetworkUnreachable
+        )));
+        #[cfg(unix)]
+        {
+            assert!(is_transient_udp_error(&Error::from_raw_os_error(
+                libc::EMSGSIZE
+            )));
+            assert!(is_transient_udp_error(&Error::from_raw_os_error(
+                libc::ENOBUFS
+            )));
+        }
+        assert!(!is_transient_udp_error(&Error::from(
+            ErrorKind::PermissionDenied
+        )));
     }
 }

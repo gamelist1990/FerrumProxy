@@ -31,8 +31,8 @@ impl Default for DdosGuardSettings {
             tcp_max_active_per_ip: 256,
             tcp_new_connections_per_second: 100.0,
             tcp_new_connection_burst: 500.0,
-            udp_packets_per_second: 240.0,
-            udp_packet_burst: 480.0,
+            udp_packets_per_second: 400.0,
+            udp_packet_burst: 800.0,
             udp_bytes_per_second: 2.0 * 1024.0 * 1024.0,
             udp_byte_burst: 4.0 * 1024.0 * 1024.0,
             udp_max_datagram_bytes: 8 * 1024,
@@ -99,6 +99,22 @@ impl DdosGuard {
     }
 
     pub fn udp_datagram_allowed(&self, ip: IpAddr, bytes: usize) -> Result<(), DropReason> {
+        self.udp_datagram_allowed_for_session(ip, bytes, false)
+    }
+
+    /// Check whether a UDP datagram is allowed. When `established_session` is true and the
+    /// datagram is a small control/keepalive packet (<= 192 bytes, covering Bedrock
+    /// NetworkStackLatency/KeepAlive, SCTP SACK/HEARTBEAT, STUN Binding, and RakNet ACK),
+    /// a dedicated control token bucket prevents chunk-transfer bursts from starving
+    /// keepalive replies or triggering temporary IP blocks.
+    pub fn udp_datagram_allowed_for_session(
+        &self,
+        ip: IpAddr,
+        bytes: usize,
+        established_session: bool,
+    ) -> Result<(), DropReason> {
+        const CONTROL_PACKET_MAX_BYTES: usize = 192;
+
         if !self.settings.enabled {
             return Ok(());
         }
@@ -119,11 +135,20 @@ impl DdosGuard {
             return Err(state.record_violation(now, DropReason::UdpDatagramTooLarge));
         }
 
+        let is_established_control = established_session && bytes <= CONTROL_PACKET_MAX_BYTES;
         if !state.udp_packets.consume(1.0, now) {
+            if is_established_control && state.udp_control_packets.consume(1.0, now) {
+                state.last_seen = now;
+                return Ok(());
+            }
             return Err(state.record_violation(now, DropReason::UdpPacketRateLimit));
         }
 
         if !state.udp_bytes.consume(bytes as f64, now) {
+            if is_established_control && state.udp_control_packets.consume(1.0, now) {
+                state.last_seen = now;
+                return Ok(());
+            }
             return Err(state.record_violation(now, DropReason::UdpByteRateLimit));
         }
 
@@ -183,6 +208,7 @@ struct IpProtectionState {
     active_tcp_connections: usize,
     tcp_new_connections: TokenBucket,
     udp_packets: TokenBucket,
+    udp_control_packets: TokenBucket,
     udp_bytes: TokenBucket,
     violations: u32,
     last_violation: Option<Instant>,
@@ -204,6 +230,7 @@ impl IpProtectionState {
                 settings.udp_packet_burst,
                 now,
             ),
+            udp_control_packets: TokenBucket::new(64.0, 128.0, now),
             udp_bytes: TokenBucket::new(
                 settings.udp_bytes_per_second,
                 settings.udp_byte_burst,
@@ -355,5 +382,31 @@ mod tests {
             assert!(guard.tcp_connection_opened(ip).is_ok());
         }
         assert!(guard.udp_datagram_allowed(ip, 10 * 1024 * 1024).is_ok());
+    }
+
+    #[test]
+    fn established_small_control_packets_survive_bulk_udp_burst() {
+        let guard = DdosGuard::new(DdosGuardSettings {
+            udp_packets_per_second: 1.0,
+            udp_packet_burst: 2.0,
+            ..DdosGuardSettings::default()
+        });
+        let ip = "192.0.2.31".parse().unwrap();
+
+        // Exhaust the normal bulk UDP bucket.
+        assert!(guard.udp_datagram_allowed_for_session(ip, 1200, true).is_ok());
+        assert!(guard.udp_datagram_allowed_for_session(ip, 1200, true).is_ok());
+        assert!(matches!(
+            guard.udp_datagram_allowed_for_session(ip, 1200, true),
+            Err(DropReason::UdpPacketRateLimit)
+        ));
+
+        // Small KeepAlive/control datagrams from an established session still pass.
+        assert!(guard.udp_datagram_allowed_for_session(ip, 64, true).is_ok());
+        // Unestablished sources do not bypass the rate limit.
+        assert!(matches!(
+            guard.udp_datagram_allowed_for_session(ip, 64, false),
+            Err(DropReason::UdpPacketRateLimit)
+        ));
     }
 }
