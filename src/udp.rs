@@ -202,6 +202,51 @@ impl UdpSession {
 pub async fn start_udp_proxy(rule: Arc<ListenerRule>, runtime: Arc<AppRuntime>) -> Result<()> {
     let port = rule.udp.context("UDP listener missing port")?;
     let bind = format!("{}:{port}", rule.bind);
+    let shared_pong: SharedPongCache = Arc::new(StdMutex::new(None));
+
+    #[cfg(target_os = "linux")]
+    if port != 0 {
+        if let Ok(bind_addr) = bind.parse::<SocketAddr>() {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(1, 4))
+                .unwrap_or(2);
+            let mut sockets = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                match bind_reuseport_udp(bind_addr) {
+                    Ok(sock) => {
+                        apply_udp_buffer_sizes(&sock, "udp listener");
+                        sockets.push(Arc::new(sock));
+                    }
+                    Err(err) => {
+                        warn!("SO_REUSEPORT UDP bind failed on {bind_addr} ({err}); falling back to single socket");
+                        sockets.clear();
+                        break;
+                    }
+                }
+            }
+            if !sockets.is_empty() {
+                info!(
+                    "UDP listening on {bind} ({} SO_REUSEPORT worker(s), recvmmsg batching enabled)",
+                    sockets.len()
+                );
+                let mut iter = sockets.into_iter();
+                let first = iter.next().unwrap();
+                for sock in iter {
+                    let rule_c = Arc::clone(&rule);
+                    let runtime_c = Arc::clone(&runtime);
+                    let pong_c = Arc::clone(&shared_pong);
+                    tokio::spawn(async move {
+                        if let Err(err) = run_udp_worker_linux(sock, rule_c, runtime_c, pong_c).await
+                        {
+                            error!("UDP SO_REUSEPORT worker on {bind_addr} exited: {err:#}");
+                        }
+                    });
+                }
+                return run_udp_worker_linux(first, rule, runtime, shared_pong).await;
+            }
+        }
+    }
+
     let server = Arc::new(
         UdpSocket::bind(&bind)
             .await
@@ -210,7 +255,6 @@ pub async fn start_udp_proxy(rule: Arc<ListenerRule>, runtime: Arc<AppRuntime>) 
 
     apply_udp_buffer_sizes(&server, "udp listener");
     let sessions: SessionMap = Arc::new(StdMutex::new(HashMap::new()));
-    let shared_pong: SharedPongCache = Arc::new(StdMutex::new(None));
 
     info!("UDP listening on {bind}");
 
@@ -222,9 +266,6 @@ pub async fn start_udp_proxy(rule: Arc<ListenerRule>, runtime: Arc<AppRuntime>) 
             continue;
         }
 
-        // P99 最適化: `buf[..len].to_vec()` によるパケット毎のヒープ確保を削除。
-        // handle_datagram は await されるだけで spawn しないので、buf の借用は
-        // 次の recv_from が呼ばれるまで生存し続けるため安全。
         if let Err(err) = handle_datagram(
             &server,
             &sessions,
@@ -237,6 +278,173 @@ pub async fn start_udp_proxy(rule: Arc<ListenerRule>, runtime: Arc<AppRuntime>) 
         .await
         {
             warn!("UDP datagram from {peer} failed: {err:#}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn bind_reuseport_udp(addr: SocketAddr) -> Result<UdpSocket> {
+    use socket2::{Domain, Protocol as SockProtocol, Socket, Type};
+
+    let domain = match addr {
+        SocketAddr::V4(_) => Domain::IPV4,
+        SocketAddr::V6(_) => Domain::IPV6,
+    };
+    let socket = Socket::new(domain, Type::DGRAM, Some(SockProtocol::UDP))
+        .with_context(|| format!("failed to create UDP socket for {addr}"))?;
+    socket.set_reuse_address(true)?;
+    socket.set_reuse_port(true)?;
+    if addr.is_ipv6() {
+        let _ = socket.set_only_v6(false);
+    }
+    socket.set_nonblocking(true)?;
+    socket
+        .bind(&addr.into())
+        .with_context(|| format!("failed to bind SO_REUSEPORT UDP socket {addr}"))?;
+    let std_sock: std::net::UdpSocket = socket.into();
+    Ok(UdpSocket::from_std(std_sock)?)
+}
+
+#[cfg(target_os = "linux")]
+fn sockaddr_storage_to_socket_addr(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
+    match storage.ss_family as libc::c_int {
+        libc::AF_INET => {
+            let sin: &libc::sockaddr_in = unsafe { &*(storage as *const _ as *const libc::sockaddr_in) };
+            let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+            let port = u16::from_be(sin.sin_port);
+            Some(SocketAddr::new(IpAddr::V4(ip), port))
+        }
+        libc::AF_INET6 => {
+            let sin6: &libc::sockaddr_in6 =
+                unsafe { &*(storage as *const _ as *const libc::sockaddr_in6) };
+            let ip = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+            let port = u16::from_be(sin6.sin6_port);
+            Some(SocketAddr::new(IpAddr::V6(ip), port))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct RecvMmsgBatch {
+    bufs: Vec<Vec<u8>>,
+    addrs: Vec<libc::sockaddr_storage>,
+    _iovs: Vec<libc::iovec>,
+    msgs: Vec<libc::mmsghdr>,
+}
+
+// SAFETY: `RecvMmsgBatch` exclusively owns its heap-allocated `bufs`, `addrs`, `_iovs`,
+// and `msgs` vectors. Moving the struct across threads does not relocate the heap
+// allocations that the raw pointers inside `_iovs` and `msgs` refer to.
+#[cfg(target_os = "linux")]
+unsafe impl Send for RecvMmsgBatch {}
+
+#[cfg(target_os = "linux")]
+impl RecvMmsgBatch {
+    fn new(batch_size: usize) -> Self {
+        let mut bufs: Vec<Vec<u8>> = (0..batch_size)
+            .map(|_| vec![0u8; MAX_DATAGRAM_SIZE])
+            .collect();
+        let mut addrs: Vec<libc::sockaddr_storage> =
+            vec![unsafe { std::mem::zeroed() }; batch_size];
+        let mut iovs: Vec<libc::iovec> = bufs
+            .iter_mut()
+            .map(|b| libc::iovec {
+                iov_base: b.as_mut_ptr() as *mut libc::c_void,
+                iov_len: b.len(),
+            })
+            .collect();
+        let msgs: Vec<libc::mmsghdr> = (0..batch_size)
+            .map(|i| {
+                let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+                hdr.msg_name = &mut addrs[i] as *mut _ as *mut libc::c_void;
+                hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                hdr.msg_iov = &mut iovs[i] as *mut libc::iovec;
+                hdr.msg_iovlen = 1;
+                libc::mmsghdr {
+                    msg_hdr: hdr,
+                    msg_len: 0,
+                }
+            })
+            .collect();
+        Self {
+            bufs,
+            addrs,
+            _iovs: iovs,
+            msgs,
+        }
+    }
+
+    fn recv(&mut self, fd: i32) -> std::io::Result<usize> {
+        for msg in &mut self.msgs {
+            msg.msg_hdr.msg_namelen =
+                std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            msg.msg_hdr.msg_flags = 0;
+            msg.msg_len = 0;
+        }
+        let rc = unsafe {
+            libc::recvmmsg(
+                fd,
+                self.msgs.as_mut_ptr(),
+                self.msgs.len() as libc::c_uint,
+                libc::MSG_DONTWAIT,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(rc as usize)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn run_udp_worker_linux(
+    server: Arc<UdpSocket>,
+    rule: Arc<ListenerRule>,
+    runtime: Arc<AppRuntime>,
+    shared_pong: SharedPongCache,
+) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    use tokio::io::Interest;
+
+    const RECVMMSG_BATCH: usize = 16;
+    let sessions: SessionMap = Arc::new(StdMutex::new(HashMap::new()));
+    let fd = server.as_raw_fd();
+    let mut batch = RecvMmsgBatch::new(RECVMMSG_BATCH);
+
+    loop {
+        server.readable().await?;
+        let count = match server.try_io(Interest::READABLE, || batch.recv(fd)) {
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        };
+
+        for i in 0..count {
+            let len = (batch.msgs[i].msg_len as usize).min(MAX_DATAGRAM_SIZE);
+            let Some(peer) = sockaddr_storage_to_socket_addr(&batch.addrs[i]) else {
+                continue;
+            };
+            if runtime.ip_block.is_blocked(peer.ip()) {
+                debug!("IP block: dropped UDP datagram from {peer}");
+                continue;
+            }
+            if let Err(err) = handle_datagram(
+                &server,
+                &sessions,
+                &rule,
+                &runtime,
+                &shared_pong,
+                peer,
+                &batch.bufs[i][..len],
+            )
+            .await
+            {
+                warn!("UDP datagram from {peer} failed: {err:#}");
+            }
         }
     }
 }

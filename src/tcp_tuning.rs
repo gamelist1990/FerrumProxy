@@ -22,6 +22,18 @@ const TCP_SLOW_START_AFTER_IDLE: &str = "/proc/sys/net/ipv4/tcp_slow_start_after
 #[cfg(target_os = "linux")]
 const TCP_MTU_PROBING: &str = "/proc/sys/net/ipv4/tcp_mtu_probing";
 #[cfg(target_os = "linux")]
+const TCP_THIN_LINEAR_TIMEOUTS: &str = "/proc/sys/net/ipv4/tcp_thin_linear_timeouts";
+#[cfg(target_os = "linux")]
+const TCP_AUTOCORKING: &str = "/proc/sys/net/ipv4/tcp_autocorking";
+#[cfg(target_os = "linux")]
+const TCP_ECN: &str = "/proc/sys/net/ipv4/tcp_ecn";
+#[cfg(target_os = "linux")]
+const TCP_TW_REUSE: &str = "/proc/sys/net/ipv4/tcp_tw_reuse";
+#[cfg(target_os = "linux")]
+const TCP_NO_METRICS_SAVE: &str = "/proc/sys/net/ipv4/tcp_no_metrics_save";
+#[cfg(target_os = "linux")]
+const TCP_FRTO: &str = "/proc/sys/net/ipv4/tcp_frto";
+#[cfg(target_os = "linux")]
 const CORE_RMEM_MAX: &str = "/proc/sys/net/core/rmem_max";
 #[cfg(target_os = "linux")]
 const CORE_WMEM_MAX: &str = "/proc/sys/net/core/wmem_max";
@@ -359,6 +371,18 @@ fn tune_linux_low_latency_sysctls() {
     write_sysctl_exact(TCP_SLOW_START_AFTER_IDLE, "0", "tcp_slow_start_after_idle");
     // Enable PLPMTUD so players behind PPPoE/mobile/tunnel MTUs do not suffer blackhole stalls.
     write_sysctl_exact(TCP_MTU_PROBING, "1", "tcp_mtu_probing");
+    // Use linear retransmit timeouts on thin interactive streams (Minecraft) instead of exponential
+    // backoff so lossy players recover fast instead of freezing for seconds.
+    write_sysctl_exact(TCP_THIN_LINEAR_TIMEOUTS, "1", "tcp_thin_linear_timeouts");
+    // Disable kernel autocorking so small game packets are transmitted immediately.
+    write_sysctl_exact(TCP_AUTOCORKING, "0", "tcp_autocorking");
+    // Enable ECN and Forward RTO-Recovery for high-jitter wireless/mobile links.
+    write_sysctl_exact(TCP_ECN, "1", "tcp_ecn");
+    write_sysctl_exact(TCP_FRTO, "2", "tcp_frto");
+    // Reuse TIME_WAIT sockets for fast reconnects and warm upstream pools.
+    write_sysctl_exact(TCP_TW_REUSE, "1", "tcp_tw_reuse");
+    // Do not poison future connections with stale bad RTT/cwnd metrics after a transient spike.
+    write_sysctl_exact(TCP_NO_METRICS_SAVE, "1", "tcp_no_metrics_save");
     // Ensure kernel socket buffer ceiling can honor 4 MiB UDP buffers instead of clamping to 212 KiB.
     raise_sysctl_min(CORE_RMEM_MAX, 16 * 1024 * 1024, "net.core.rmem_max");
     raise_sysctl_min(CORE_WMEM_MAX, 16 * 1024 * 1024, "net.core.wmem_max");
