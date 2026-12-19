@@ -27,7 +27,7 @@ use crate::proxy_protocol::{build_proxy_v2_header, parse_proxy_chain};
 use crate::runtime::{AppRuntime, PerformanceMetrics};
 use crate::tcp_tuning::apply_tcp_low_latency;
 #[cfg(target_os = "linux")]
-use crate::tcp_tuning::rearm_tcp_quickack;
+use crate::tcp_tuning::{adapt_client_tcp_for_link_quality, rearm_tcp_quickack, LinkProfile};
 use crate::tls_config::{certificate_stamp, resolve_tls_acceptor};
 
 mod trusted_http;
@@ -571,7 +571,7 @@ async fn copy_bidirectional(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Direction {
     ClientToTarget,
     TargetToClient,
@@ -637,9 +637,17 @@ async fn splice_loop(
     let reader_fd = reader.as_ref().as_raw_fd();
     let writer_fd = writer.as_ref().as_raw_fd();
     let flags = libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK;
+    let adapt_client_link =
+        direction == Direction::TargetToClient && buf_size == GAME_RELAY_BUFFER_SIZE;
+    let mut link_profile = LinkProfile::Fast;
+    let mut last_link_check = Instant::now();
     let mut total = 0u64;
 
     loop {
+        if adapt_client_link && last_link_check.elapsed() >= Duration::from_secs(2) {
+            link_profile = adapt_client_tcp_for_link_quality(writer_fd, link_profile);
+            last_link_check = Instant::now();
+        }
         reader.readable().await?;
         let n = match reader.as_ref().try_io(Interest::READABLE, || {
             let rc = unsafe {

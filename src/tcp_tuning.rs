@@ -22,7 +22,21 @@ const TCP_SLOW_START_AFTER_IDLE: &str = "/proc/sys/net/ipv4/tcp_slow_start_after
 #[cfg(target_os = "linux")]
 const TCP_MTU_PROBING: &str = "/proc/sys/net/ipv4/tcp_mtu_probing";
 #[cfg(target_os = "linux")]
+const TCP_BASE_MSS: &str = "/proc/sys/net/ipv4/tcp_base_mss";
+#[cfg(target_os = "linux")]
 const TCP_THIN_LINEAR_TIMEOUTS: &str = "/proc/sys/net/ipv4/tcp_thin_linear_timeouts";
+#[cfg(target_os = "linux")]
+const TCP_EARLY_RETRANS: &str = "/proc/sys/net/ipv4/tcp_early_retrans";
+#[cfg(target_os = "linux")]
+const TCP_RECOVERY: &str = "/proc/sys/net/ipv4/tcp_recovery";
+#[cfg(target_os = "linux")]
+const TCP_SACK: &str = "/proc/sys/net/ipv4/tcp_sack";
+#[cfg(target_os = "linux")]
+const TCP_DSACK: &str = "/proc/sys/net/ipv4/tcp_dsack";
+#[cfg(target_os = "linux")]
+const TCP_NOTSENT_LOWAT_SYSCTL: &str = "/proc/sys/net/ipv4/tcp_notsent_lowat";
+#[cfg(target_os = "linux")]
+const TCP_RETRIES1: &str = "/proc/sys/net/ipv4/tcp_retries1";
 #[cfg(target_os = "linux")]
 const TCP_AUTOCORKING: &str = "/proc/sys/net/ipv4/tcp_autocorking";
 #[cfg(target_os = "linux")]
@@ -42,16 +56,136 @@ const CORE_NETDEV_MAX_BACKLOG: &str = "/proc/sys/net/core/netdev_max_backlog";
 
 /// Low-delay TOS value (IPTOS_LOWDELAY) for interactive game packets.
 const IPTOS_LOWDELAY: u32 = 0x10;
-/// Unsent bytes threshold for interactive/game TCP streams (16 KiB).
-/// Prevents kernel send-buffer bloat for high-RTT / packet-loss players.
+/// Unsent bytes threshold for interactive/game TCP streams on normal links (16 KiB).
 #[cfg(target_os = "linux")]
 pub const INTERACTIVE_TCP_NOTSENT_LOWAT: u32 = 16 * 1024;
+/// Tighter unsent bytes threshold for mobile/wireless/lossy links (4 KiB).
+#[cfg(target_os = "linux")]
+const MOBILE_TCP_NOTSENT_LOWAT: u32 = 4 * 1024;
+/// Ultra-tight unsent bytes threshold for slow/DSL/telephone/congested links (2 KiB).
+/// Prevents chunk-load bursts from inflating ping on 1-3 Mbps uplinks/downlinks.
+#[cfg(target_os = "linux")]
+const SLOW_LINK_TCP_NOTSENT_LOWAT: u32 = 2 * 1024;
 /// Unsent bytes threshold for bulk/HTTP TCP streams (128 KiB).
 #[cfg(target_os = "linux")]
 pub const BULK_TCP_NOTSENT_LOWAT: u32 = 128 * 1024;
+/// Safe MSS cap for PPPoE (1492) / 4G-5G mobile (1420) / MAP-E links.
+#[cfg(target_os = "linux")]
+const MOBILE_TCP_MAXSEG: i32 = 1360;
+/// Compact MSS cap for slow DSL/telephone/high-loss links to reduce wire
+/// serialization delay and avoid carrier fragmentation.
+#[cfg(target_os = "linux")]
+const SLOW_LINK_TCP_MAXSEG: i32 = 1200;
 /// Abort stalled/half-open TCP connections after 20s instead of Linux's ~15m default.
 #[cfg(target_os = "linux")]
 const TCP_USER_TIMEOUT_MS: u32 = 20_000;
+
+/// Adaptive client link quality classification derived from Linux `TCP_INFO`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkProfile {
+    Fast,
+    MobileOrLossy,
+    SlowOrDsl,
+}
+
+pub fn classify_link_profile(rtt_us: u32, rttvar_us: u32, total_retrans: u32) -> LinkProfile {
+    if rtt_us >= 140_000 || rttvar_us >= 50_000 || total_retrans >= 5 {
+        LinkProfile::SlowOrDsl
+    } else if rtt_us >= 60_000 || rttvar_us >= 20_000 || total_retrans >= 1 {
+        LinkProfile::MobileOrLossy
+    } else {
+        LinkProfile::Fast
+    }
+}
+
+/// Inspects kernel `TCP_INFO` on a client-facing game socket and dynamically
+/// tightens `TCP_NOTSENT_LOWAT` and `TCP_MAXSEG` for mobile, DSL/PPPoE, and
+/// slow/lossy links so chunk bursts never inflate player ping.
+pub fn adapt_client_tcp_for_link_quality(stream_fd: i32, current: LinkProfile) -> LinkProfile {
+    #[cfg(target_os = "linux")]
+    {
+        let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream_fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                &mut info as *mut libc::tcp_info as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return current;
+        }
+        let next = classify_link_profile(info.tcpi_rtt, info.tcpi_rttvar, info.tcpi_total_retrans);
+        if next == current {
+            return current;
+        }
+        match next {
+            LinkProfile::Fast => {
+                set_linux_sockopt_i32(
+                    stream_fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_NOTSENT_LOWAT,
+                    INTERACTIVE_TCP_NOTSENT_LOWAT as i32,
+                    "TCP_NOTSENT_LOWAT",
+                    "adaptive-fast",
+                );
+            }
+            LinkProfile::MobileOrLossy => {
+                set_linux_sockopt_i32(
+                    stream_fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_NOTSENT_LOWAT,
+                    MOBILE_TCP_NOTSENT_LOWAT as i32,
+                    "TCP_NOTSENT_LOWAT",
+                    "adaptive-mobile",
+                );
+                set_linux_sockopt_i32(
+                    stream_fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_MAXSEG,
+                    MOBILE_TCP_MAXSEG,
+                    "TCP_MAXSEG",
+                    "adaptive-mobile",
+                );
+            }
+            LinkProfile::SlowOrDsl => {
+                set_linux_sockopt_i32(
+                    stream_fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_NOTSENT_LOWAT,
+                    SLOW_LINK_TCP_NOTSENT_LOWAT as i32,
+                    "TCP_NOTSENT_LOWAT",
+                    "adaptive-slow-dsl",
+                );
+                set_linux_sockopt_i32(
+                    stream_fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_MAXSEG,
+                    SLOW_LINK_TCP_MAXSEG,
+                    "TCP_MAXSEG",
+                    "adaptive-slow-dsl",
+                );
+            }
+        }
+        debug!(
+            "Adaptive TCP profile {:?} -> {:?} (rtt={}ms, rttvar={}ms, retrans={})",
+            current,
+            next,
+            info.tcpi_rtt / 1000,
+            info.tcpi_rttvar / 1000,
+            info.tcpi_total_retrans
+        );
+        next
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = stream_fd;
+        current
+    }
+}
 
 pub fn tune_system_tcp() {
     #[cfg(target_os = "linux")]
@@ -86,12 +220,16 @@ pub fn apply_tcp_low_latency(stream: &TcpStream, interactive: bool, context: &st
     apply_tcp_keepalive(stream, context);
     apply_tcp_buffer_sizes(stream, context);
 
-    use socket2::SockRef;
-    let sock = SockRef::from(stream);
-    if let Ok(local) = stream.local_addr() {
-        if local.is_ipv4() {
-            if let Err(err) = sock.set_tos(IPTOS_LOWDELAY) {
-                debug!("Failed to set IP_TOS lowdelay for {context}: {err}");
+    // Mark only interactive game sockets with IPTOS_LOWDELAY (0x10) so Linux
+    // `sch_fq` schedules game packets in Priority Band 0 ahead of HTTP/bulk traffic.
+    if interactive {
+        use socket2::SockRef;
+        let sock = SockRef::from(stream);
+        if let Ok(local) = stream.local_addr() {
+            if local.is_ipv4() {
+                if let Err(err) = sock.set_tos(IPTOS_LOWDELAY) {
+                    debug!("Failed to set IP_TOS lowdelay for {context}: {err}");
+                }
             }
         }
     }
@@ -107,9 +245,15 @@ pub fn apply_tcp_low_latency(stream: &TcpStream, interactive: bool, context: &st
         set_linux_sockopt_i32(fd, libc::IPPROTO_TCP, libc::TCP_NOTSENT_LOWAT, lowat as i32, "TCP_NOTSENT_LOWAT", context);
         set_linux_sockopt_i32(fd, libc::IPPROTO_TCP, libc::TCP_QUICKACK, 1, "TCP_QUICKACK", context);
         set_linux_sockopt_i32(fd, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, TCP_USER_TIMEOUT_MS as i32, "TCP_USER_TIMEOUT", context);
-        if let Ok(local) = stream.local_addr() {
-            if local.is_ipv6() {
-                set_linux_sockopt_i32(fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS, IPTOS_LOWDELAY as i32, "IPV6_TCLASS", context);
+        if interactive {
+            // Per-socket thin-stream optimizations: 1-dupack fast retransmit and
+            // linear retransmit timeouts prevent 200-1000ms stalls on mobile/DSL loss.
+            set_linux_sockopt_i32(fd, libc::IPPROTO_TCP, libc::TCP_THIN_LINEAR_TIMEOUTS, 1, "TCP_THIN_LINEAR_TIMEOUTS", context);
+            set_linux_sockopt_i32(fd, libc::IPPROTO_TCP, libc::TCP_THIN_DUPACK, 1, "TCP_THIN_DUPACK", context);
+            if let Ok(local) = stream.local_addr() {
+                if local.is_ipv6() {
+                    set_linux_sockopt_i32(fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS, IPTOS_LOWDELAY as i32, "IPV6_TCLASS", context);
+                }
             }
         }
     }
@@ -369,11 +513,22 @@ fn set_linux_sockopt_i32(
 fn tune_linux_low_latency_sysctls() {
     // Prevent cwnd collapse back to IW10 after short idle gaps (critical for high-RTT players).
     write_sysctl_exact(TCP_SLOW_START_AFTER_IDLE, "0", "tcp_slow_start_after_idle");
-    // Enable PLPMTUD so players behind PPPoE/mobile/tunnel MTUs do not suffer blackhole stalls.
-    write_sysctl_exact(TCP_MTU_PROBING, "1", "tcp_mtu_probing");
+    // Always-on PLPMTUD starting from 1024B MSS so PPPoE/DSL/4G/5G/MAP-E/DS-Lite links
+    // never hit a PMTUD blackhole stall.
+    write_sysctl_exact(TCP_MTU_PROBING, "2", "tcp_mtu_probing");
+    write_sysctl_exact(TCP_BASE_MSS, "1024", "tcp_base_mss");
     // Use linear retransmit timeouts on thin interactive streams (Minecraft) instead of exponential
     // backoff so lossy players recover fast instead of freezing for seconds.
     write_sysctl_exact(TCP_THIN_LINEAR_TIMEOUTS, "1", "tcp_thin_linear_timeouts");
+    // Enable RACK-TLP, Early Retransmit, SACK/DSACK for fast recovery on high-jitter mobile/DSL.
+    write_sysctl_exact(TCP_EARLY_RETRANS, "3", "tcp_early_retrans");
+    write_sysctl_exact(TCP_RECOVERY, "1", "tcp_recovery");
+    write_sysctl_exact(TCP_SACK, "1", "tcp_sack");
+    write_sysctl_exact(TCP_DSACK, "1", "tcp_dsack");
+    // Cap default unsent buffer globally to 16 KiB to stop pre-setsockopt bufferbloat.
+    write_sysctl_exact(TCP_NOTSENT_LOWAT_SYSCTL, "16384", "tcp_notsent_lowat");
+    // Re-evaluate routes/PMTU rapidly on mobile handover / cell switches.
+    write_sysctl_exact(TCP_RETRIES1, "3", "tcp_retries1");
     // Disable kernel autocorking so small game packets are transmitted immediately.
     write_sysctl_exact(TCP_AUTOCORKING, "0", "tcp_autocorking");
     // Enable ECN and Forward RTO-Recovery for high-jitter wireless/mobile links.
@@ -432,4 +587,38 @@ fn raise_sysctl_min(path: &str, min_value: u64, name: &str) {
 #[cfg(target_os = "linux")]
 fn read_trimmed(path: impl AsRef<Path>) -> std::io::Result<String> {
     Ok(fs::read_to_string(path)?.trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_profile_classifies_fiber_mobile_and_slow_dsl() {
+        assert_eq!(classify_link_profile(18_000, 3_000, 0), LinkProfile::Fast);
+        assert_eq!(
+            classify_link_profile(75_000, 8_000, 0),
+            LinkProfile::MobileOrLossy
+        );
+        assert_eq!(
+            classify_link_profile(30_000, 25_000, 0),
+            LinkProfile::MobileOrLossy
+        );
+        assert_eq!(
+            classify_link_profile(25_000, 5_000, 1),
+            LinkProfile::MobileOrLossy
+        );
+        assert_eq!(
+            classify_link_profile(160_000, 10_000, 0),
+            LinkProfile::SlowOrDsl
+        );
+        assert_eq!(
+            classify_link_profile(50_000, 60_000, 0),
+            LinkProfile::SlowOrDsl
+        );
+        assert_eq!(
+            classify_link_profile(40_000, 5_000, 5),
+            LinkProfile::SlowOrDsl
+        );
+    }
 }
