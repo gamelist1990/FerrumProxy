@@ -310,19 +310,38 @@ pub fn apply_tcp_buffer_sizes(stream: &TcpStream, context: &str) {
 pub fn apply_udp_buffer_sizes(socket: &tokio::net::UdpSocket, context: &str) {
     use socket2::SockRef;
 
-    const TARGET_BYTES: usize = 4 * 1024 * 1024;
+    // Keep SO_RCVBUF large (4 MiB) so incoming chunk bursts never tail-drop in the kernel
+    // receive ring, while bounding SO_SNDBUF to 512 KiB so stale chunk datagrams cannot
+    // build multi-second send-queue bufferbloat ahead of tiny KeepAlive / NetworkStackLatency
+    // and SCTP SACK packets (critical for Geyser forward-player-ping=true).
+    const RECV_TARGET_BYTES: usize = 4 * 1024 * 1024;
+    const SEND_TARGET_BYTES: usize = 512 * 1024;
 
     let sock = SockRef::from(socket);
-    if let Err(err) = sock.set_send_buffer_size(TARGET_BYTES) {
-        warn!("Failed to enlarge UDP send buffer for {context}: {err}");
+    if let Err(err) = sock.set_send_buffer_size(SEND_TARGET_BYTES) {
+        warn!("Failed to tune UDP send buffer for {context}: {err}");
     }
-    if let Err(err) = sock.set_recv_buffer_size(TARGET_BYTES) {
+    if let Err(err) = sock.set_recv_buffer_size(RECV_TARGET_BYTES) {
         warn!("Failed to enlarge UDP recv buffer for {context}: {err}");
     }
     if let Ok(local) = socket.local_addr() {
         if local.is_ipv4() {
             if let Err(err) = sock.set_tos(IPTOS_LOWDELAY) {
                 debug!("Failed to set UDP IP_TOS lowdelay for {context}: {err}");
+            }
+            #[cfg(target_os = "linux")]
+            {
+                // Disable DF-bit PMTUD blackholes on forwarded Bedrock/NetherNet UDP datagrams
+                // crossing Tailscale (1280B MTU), PPPoE/MAP-E/DS-Lite, or 4G/5G links so a
+                // 1400B datagram never triggers EMSGSIZE or stalls SCTP/KeepAlive delivery.
+                set_linux_sockopt_i32(
+                    socket.as_raw_fd(),
+                    libc::IPPROTO_IP,
+                    libc::IP_MTU_DISCOVER,
+                    libc::IP_PMTUDISC_DONT,
+                    "IP_MTU_DISCOVER",
+                    context,
+                );
             }
         }
         #[cfg(target_os = "linux")]
@@ -336,6 +355,19 @@ pub fn apply_udp_buffer_sizes(socket: &tokio::net::UdpSocket, context: &str) {
                 context,
             );
         }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // TC_PRIO_INTERACTIVE (6) puts game UDP & KeepAlive packets in Band 0 of sch_fq
+        // ahead of bulk TCP transfers.
+        set_linux_sockopt_i32(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PRIORITY,
+            6,
+            "SO_PRIORITY",
+            context,
+        );
     }
 }
 
