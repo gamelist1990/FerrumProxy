@@ -465,31 +465,34 @@ async fn copy_bidirectional(
     // Lock-free plain TCP fast path: uses `TcpStream::into_split()` (zero
     // Mutex contention, zero dynamic dispatch), coalesces PROXY v2 header +
     // initial payload into a single TCP segment, and re-arms Linux TCP_QUICKACK.
+    // Runs both directions concurrently inside the connection task via `try_join!`
+    // to avoid two extra `tokio::spawn` allocations and scheduler hops per connection.
     let (client, mut target) = match (client, target) {
         (ProxyStream::Plain(client_tcp), ProxyStream::Plain(target_tcp))
             if !signaling && target_config.url_protocol.is_none() =>
         {
             let (client_read, client_write) = client_tcp.into_split();
             let (target_read, target_write) = target_tcp.into_split();
-            let c2t = tokio::spawn(pump_tcp_fast(
-                client_read,
-                target_write,
-                proxy_header,
-                initial_client_payload,
-                runtime.metrics.clone(),
-                Direction::ClientToTarget,
-                buf_size,
-            ));
-            let t2c = tokio::spawn(pump_tcp_fast(
-                target_read,
-                client_write,
-                None,
-                Vec::new(),
-                runtime.metrics.clone(),
-                Direction::TargetToClient,
-                buf_size,
-            ));
-            let (sent, recv) = run_relay(c2t, t2c).await?;
+            let (sent, recv) = tokio::try_join!(
+                pump_tcp_fast(
+                    client_read,
+                    target_write,
+                    proxy_header,
+                    initial_client_payload,
+                    runtime.metrics.clone(),
+                    Direction::ClientToTarget,
+                    buf_size,
+                ),
+                pump_tcp_fast(
+                    target_read,
+                    client_write,
+                    None,
+                    Vec::new(),
+                    runtime.metrics.clone(),
+                    Direction::TargetToClient,
+                    buf_size,
+                ),
+            )?;
             debug!("TCP closed {client_addr} => {target_addr} sent={sent} recv={recv}");
             return Ok(());
         }
@@ -608,11 +611,15 @@ fn record_bytes(metrics: &PerformanceMetrics, direction: Direction, bytes: usize
 struct PipeGuard {
     read_fd: i32,
     write_fd: i32,
+    dirty: bool,
 }
 
 #[cfg(target_os = "linux")]
 impl PipeGuard {
-    fn new(pipe_size: usize) -> io::Result<Self> {
+    fn acquire(pipe_size: usize) -> io::Result<Self> {
+        if let Some(pipe) = pipe_pool().lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Ok(pipe);
+        }
         let mut fds = [0i32; 2];
         let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
         if rc != 0 {
@@ -621,10 +628,29 @@ impl PipeGuard {
         let guard = Self {
             read_fd: fds[0],
             write_fd: fds[1],
+            dirty: false,
         };
         let _ = unsafe { libc::fcntl(guard.write_fd, libc::F_SETPIPE_SZ, pipe_size as libc::c_int) };
         Ok(guard)
     }
+
+    fn release(mut self) {
+        if !self.dirty {
+            let mut pool = pipe_pool().lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < 64 {
+                pool.push(self);
+                return;
+            }
+        }
+        // Mark dirty so Drop closes the fds cleanly.
+        self.dirty = true;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pipe_pool() -> &'static StdMutex<Vec<PipeGuard>> {
+    static POOL: OnceLock<StdMutex<Vec<PipeGuard>>> = OnceLock::new();
+    POOL.get_or_init(|| StdMutex::new(Vec::with_capacity(64)))
 }
 
 #[cfg(target_os = "linux")]
@@ -650,13 +676,14 @@ async fn splice_loop(
     use std::os::fd::AsRawFd;
     use tokio::io::Interest;
 
-    let pipe = match PipeGuard::new(buf_size) {
+    let mut pipe = match PipeGuard::acquire(HTTP_RELAY_BUFFER_SIZE) {
         Ok(p) => p,
         Err(_) => return Ok(None),
     };
     let reader_fd = reader.as_ref().as_raw_fd();
     let writer_fd = writer.as_ref().as_raw_fd();
     let flags = libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK;
+    let splice_chunk = HTTP_RELAY_BUFFER_SIZE;
     let adapt_client_link =
         direction == Direction::TargetToClient && buf_size == GAME_RELAY_BUFFER_SIZE;
     let mut link_state = AdaptiveLinkState::default();
@@ -668,7 +695,6 @@ async fn splice_loop(
             adapt_client_tcp_for_link_quality(writer_fd, &mut link_state);
             last_link_check = Instant::now();
         }
-        reader.readable().await?;
         let n = match reader.as_ref().try_io(Interest::READABLE, || {
             let rc = unsafe {
                 libc::splice(
@@ -676,7 +702,7 @@ async fn splice_loop(
                     std::ptr::null_mut(),
                     pipe.write_fd,
                     std::ptr::null_mut(),
-                    buf_size,
+                    splice_chunk,
                     flags,
                 )
             };
@@ -688,7 +714,10 @@ async fn splice_loop(
         }) {
             Ok(0) => break,
             Ok(n) => n,
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                reader.readable().await?;
+                continue;
+            }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err)
                 if matches!(
@@ -696,18 +725,19 @@ async fn splice_loop(
                     Some(libc::EINVAL) | Some(libc::ENOSYS)
                 ) && total == 0 =>
             {
+                pipe.release();
                 return Ok(None);
             }
             Err(err) => return Err(err),
         };
 
-        if buf_size == GAME_RELAY_BUFFER_SIZE || n < 4096 {
+        if n < 4096 {
             rearm_tcp_quickack(reader_fd);
         }
 
+        pipe.dirty = true;
         let mut remaining = n;
         while remaining > 0 {
-            writer.writable().await?;
             let written = match writer.as_ref().try_io(Interest::WRITABLE, || {
                 let rc = unsafe {
                     libc::splice(
@@ -732,7 +762,10 @@ async fn splice_loop(
                     ));
                 }
                 Ok(w) => w,
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    writer.writable().await?;
+                    continue;
+                }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) => return Err(err),
             };
@@ -741,8 +774,10 @@ async fn splice_loop(
             record_bytes(metrics, direction, written);
             total += written as u64;
         }
+        pipe.dirty = false;
     }
 
+    pipe.release();
     Ok(Some(total))
 }
 

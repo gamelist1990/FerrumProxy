@@ -409,7 +409,7 @@ async fn run_udp_worker_linux(
     use std::os::fd::AsRawFd;
     use tokio::io::Interest;
 
-    const RECVMMSG_BATCH: usize = 16;
+    const RECVMMSG_BATCH: usize = 32;
     let sessions: SessionMap = Arc::new(StdMutex::new(HashMap::new()));
     let fd = server.as_raw_fd();
     let mut batch = RecvMmsgBatch::new(RECVMMSG_BATCH);
@@ -571,15 +571,15 @@ async fn handle_datagram(
     // forwards the binary PROXY header into the RakNet decoder as packet data.
     // Re-arm only when Cloudburst's mapping has actually had enough idle time
     // to expire while FerrumProxy's longer-lived upstream socket still exists.
-    let upstream_idle_ms = session.ms_since_last_activity();
-    if rule.uses_raknet_udp()
-        && rule.haproxy
-        && upstream_idle_ms >= CLOUDBURST_PROXY_MAPPING_TIMEOUT_MS
-        && session.header_sent.swap(false, Ordering::Relaxed)
-    {
-        debug!(
-            "UDP PROXY mapping for {peer} expired after {upstream_idle_ms}ms idle; re-arming initial header"
-        );
+    if rule.uses_raknet_udp() && rule.haproxy {
+        let upstream_idle_ms = session.ms_since_last_activity();
+        if upstream_idle_ms >= CLOUDBURST_PROXY_MAPPING_TIMEOUT_MS
+            && session.header_sent.swap(false, Ordering::Relaxed)
+        {
+            debug!(
+                "UDP PROXY mapping for {peer} expired after {upstream_idle_ms}ms idle; re-arming initial header"
+            );
+        }
     }
 
     try_send_udp(&rule, &runtime, &session, original_client, payload).await?;
@@ -1132,10 +1132,33 @@ async fn try_send_udp<'a>(
     original_client: SocketAddr,
     payload: &'a [u8],
 ) -> Result<()> {
+    // Zero-allocation fast path for established sessions on the primary target:
+    // avoids cloning `Vec<ProxyTarget>` + `String` fields on every single UDP packet.
+    let start = session.active_target_index.load(Ordering::Relaxed);
+    if start == 0 {
+        if let Some(target_addr) = session.primary_target.get().copied() {
+            if send_to_resolved_addr(
+                rule,
+                runtime,
+                session,
+                original_client,
+                payload,
+                target_addr,
+                target_addr.port(),
+                0,
+            )
+            .await
+            .is_ok()
+            {
+                return Ok(());
+            }
+            session.header_sent.store(false, Ordering::Relaxed);
+        }
+    }
+
     let targets = rule.targets_for(Protocol::Udp);
     let mut last_error = None;
 
-    let start = session.active_target_index.load(Ordering::Relaxed);
     for index in start..targets.len() {
         let target = &targets[index];
         let Some(target_port) = target.udp else {
@@ -1199,6 +1222,30 @@ async fn send_to_target(
         resolved
     };
 
+    send_to_resolved_addr(
+        rule,
+        runtime,
+        session,
+        original_client,
+        payload,
+        target_addr,
+        target_port,
+        target_index,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_to_resolved_addr(
+    rule: &ListenerRule,
+    runtime: &AppRuntime,
+    session: &UdpSession,
+    original_client: SocketAddr,
+    payload: &[u8],
+    target_addr: SocketAddr,
+    target_port: u16,
+    target_index: usize,
+) -> Result<()> {
     // Cloudburst RakProxyServerHandler requires a PROXY header when the
     // physical UDP sender has no cached mapping. It then advances the ByteBuf
     // past that header, caches sender -> original client, and passes the same
