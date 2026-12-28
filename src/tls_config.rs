@@ -1,14 +1,20 @@
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{bail, Context, Result};
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio_rustls::rustls::server::{ServerSessionMemoryCache, StoresServerSessions};
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
 
 use crate::config::ListenerHttpsConfig;
+
+fn shared_session_storage() -> Arc<dyn StoresServerSessions + Send + Sync> {
+    static STORAGE: OnceLock<Arc<dyn StoresServerSessions + Send + Sync>> = OnceLock::new();
+    Arc::clone(STORAGE.get_or_init(|| ServerSessionMemoryCache::new(16_384)))
+}
 
 pub fn resolve_tls_acceptor(config: Option<&ListenerHttpsConfig>) -> Result<Option<TlsAcceptor>> {
     let Some(config) = config else {
@@ -25,6 +31,7 @@ pub fn resolve_tls_acceptor(config: Option<&ListenerHttpsConfig>) -> Result<Opti
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .context("failed to build TLS server config")?;
+    server_config.session_storage = shared_session_storage();
     server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
 
     Ok(Some(TlsAcceptor::from(Arc::new(server_config))))
@@ -142,6 +149,7 @@ pub fn resolve_quic_config(config: &ListenerHttpsConfig) -> Result<quinn::Server
     let mut tls = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(load_certs(&cert_path)?, load_private_key(&key_path)?)?;
+    tls.session_storage = shared_session_storage();
     tls.alpn_protocols = vec![b"h3".to_vec()];
     // No 0-RTT: registration and mutations must never be replayable early data.
     tls.max_early_data_size = 0;
@@ -150,8 +158,8 @@ pub fn resolve_quic_config(config: &ListenerHttpsConfig) -> Result<quinn::Server
     let mut transport = quinn::TransportConfig::default();
     transport.max_concurrent_bidi_streams(32u32.into());
     transport.max_concurrent_uni_streams(8u32.into());
-    transport.stream_receive_window((512 * 1024u32).into());
-    transport.receive_window((4 * 1024 * 1024u32).into());
+    transport.stream_receive_window((2 * 1024 * 1024u32).into());
+    transport.receive_window((8 * 1024 * 1024u32).into());
     transport.max_idle_timeout(Some(std::time::Duration::from_secs(45).try_into()?));
     // Keep the peer IP fixed for application per-IP limits and PROXY identity.
     server.migration(false);

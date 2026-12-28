@@ -176,11 +176,15 @@ pub(crate) async fn wait_while_upload_active<F: std::future::Future>(
     idle: Duration,
 ) -> Result<F::Output> {
     tokio::pin!(response);
+    let sleep = tokio::time::sleep(idle);
+    tokio::pin!(sleep);
     loop {
         tokio::select! {
             result = &mut response => return Ok(result),
-            _ = activity.notified() => {},
-            _ = tokio::time::sleep(idle) => anyhow::bail!("HTTP origin inactive"),
+            _ = activity.notified() => {
+                sleep.as_mut().reset(tokio::time::Instant::now() + idle);
+            }
+            _ = &mut sleep => anyhow::bail!("HTTP origin inactive"),
         }
     }
 }

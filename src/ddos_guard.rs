@@ -10,6 +10,9 @@ const TEMP_BLOCK_AFTER_VIOLATIONS: u32 = 24;
 const TEMP_BLOCK_BASE: Duration = Duration::from_secs(20);
 const TEMP_BLOCK_MAX: Duration = Duration::from_secs(10 * 60);
 const IDLE_STATE_RETENTION: Duration = Duration::from_secs(10 * 60);
+const NUM_SHARDS: usize = 64;
+const PRUNE_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_STATES_PER_SHARD: usize = 2048;
 
 #[derive(Debug, Clone)]
 pub struct DdosGuardSettings {
@@ -40,9 +43,72 @@ impl Default for DdosGuardSettings {
     }
 }
 
+struct GuardShard {
+    states: HashMap<IpAddr, IpProtectionState>,
+    last_pruned: Instant,
+}
+
+impl GuardShard {
+    fn new(now: Instant) -> Self {
+        Self {
+            states: HashMap::new(),
+            last_pruned: now,
+        }
+    }
+
+    /// Amortized O(1) maintenance: prune idle entries at most once every
+    /// `PRUNE_INTERVAL` (or when approaching `MAX_STATES_PER_SHARD`), and evict
+    /// the oldest unblocked idle entry if a spoofed-IP flood fills the shard.
+    fn maybe_maintain(&mut self, now: Instant, incoming_ip: IpAddr) {
+        let should_prune = now.duration_since(self.last_pruned) >= PRUNE_INTERVAL
+            || self.states.len() >= MAX_STATES_PER_SHARD;
+        if should_prune {
+            prune_idle_states(&mut self.states, now);
+            self.last_pruned = now;
+        }
+        if self.states.len() >= MAX_STATES_PER_SHARD && !self.states.contains_key(&incoming_ip) {
+            if let Some(evict_ip) = self
+                .states
+                .iter()
+                .filter(|(_, s)| {
+                    s.active_tcp_connections == 0
+                        && !s.temporary_block_until.is_some_and(|u| u > now)
+                })
+                .min_by_key(|(_, s)| s.last_seen)
+                .map(|(ip, _)| *ip)
+            {
+                self.states.remove(&evict_ip);
+            } else if let Some(evict_ip) = self
+                .states
+                .iter()
+                .filter(|(_, s)| s.active_tcp_connections == 0)
+                .min_by_key(|(_, s)| s.last_seen)
+                .map(|(ip, _)| *ip)
+            {
+                self.states.remove(&evict_ip);
+            }
+        }
+    }
+}
+
+#[inline]
+fn shard_index(ip: IpAddr) -> usize {
+    let mut x = match ip {
+        IpAddr::V4(v4) => u32::from(v4) as u64,
+        IpAddr::V6(v6) => {
+            let bits = u128::from(v6);
+            (bits as u64) ^ ((bits >> 64) as u64).rotate_left(17)
+        }
+    };
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58476d1ce4e5b9);
+    x ^= x >> 27;
+    (x as usize) & (NUM_SHARDS - 1)
+}
+
 #[derive(Clone)]
 pub struct DdosGuard {
-    inner: Arc<Mutex<HashMap<IpAddr, IpProtectionState>>>,
+    shards: Arc<Vec<Mutex<GuardShard>>>,
     settings: Arc<DdosGuardSettings>,
 }
 
@@ -54,8 +120,13 @@ impl Default for DdosGuard {
 
 impl DdosGuard {
     pub fn new(settings: DdosGuardSettings) -> Self {
+        let now = Instant::now();
+        let mut shards = Vec::with_capacity(NUM_SHARDS);
+        for _ in 0..NUM_SHARDS {
+            shards.push(Mutex::new(GuardShard::new(now)));
+        }
         Self {
-            inner: Arc::new(Mutex::new(HashMap::new())),
+            shards: Arc::new(shards),
             settings: Arc::new(settings),
         }
     }
@@ -70,11 +141,14 @@ impl DdosGuard {
         }
 
         let now = Instant::now();
-        let mut guard = self.inner.lock().expect("ddos guard mutex poisoned");
-        prune_idle_states(&mut guard, now);
+        let mut shard = self.shards[shard_index(ip)]
+            .lock()
+            .expect("ddos guard mutex poisoned");
+        shard.maybe_maintain(now, ip);
 
         let settings = &self.settings;
-        let state = guard
+        let state = shard
+            .states
             .entry(ip)
             .or_insert_with(|| IpProtectionState::new(now, settings));
         if let Some(reason) = state.block_reason(now) {
@@ -120,11 +194,14 @@ impl DdosGuard {
         }
 
         let now = Instant::now();
-        let mut guard = self.inner.lock().expect("ddos guard mutex poisoned");
-        prune_idle_states(&mut guard, now);
+        let mut shard = self.shards[shard_index(ip)]
+            .lock()
+            .expect("ddos guard mutex poisoned");
+        shard.maybe_maintain(now, ip);
 
         let settings = &self.settings;
-        let state = guard
+        let state = shard
+            .states
             .entry(ip)
             .or_insert_with(|| IpProtectionState::new(now, settings));
         if let Some(reason) = state.block_reason(now) {
@@ -157,8 +234,10 @@ impl DdosGuard {
     }
 
     fn tcp_connection_closed(&self, ip: IpAddr) {
-        let mut guard = self.inner.lock().expect("ddos guard mutex poisoned");
-        let Some(state) = guard.get_mut(&ip) else {
+        let mut shard = self.shards[shard_index(ip)]
+            .lock()
+            .expect("ddos guard mutex poisoned");
+        let Some(state) = shard.states.get_mut(&ip) else {
             return;
         };
         state.active_tcp_connections = state.active_tcp_connections.saturating_sub(1);

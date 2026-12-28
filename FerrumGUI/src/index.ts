@@ -566,16 +566,26 @@ function performanceCachePath(instance: FerrumProxyInstance): string {
   return path.join(instance.dataDir, 'performance-cache.json');
 }
 
+const performanceCacheByInstance = new Map<string, PerformanceCache>();
+const performanceCacheFlushTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const pendingGeoResolutions = new Set<string>();
+const PERFORMANCE_CACHE_FLUSH_MS = 5000;
+
 async function readPerformanceCache(instance: FerrumProxyInstance): Promise<PerformanceCache> {
+  const cached = performanceCacheByInstance.get(instance.id);
+  if (cached) return cached;
   try {
     const parsed = JSON.parse(await fs.readFile(performanceCachePath(instance), 'utf-8')) as PerformanceCache;
-    if (parsed?.version === 1 && parsed.accumulated) return parsed;
+    if (parsed?.version === 1 && parsed.accumulated) {
+      performanceCacheByInstance.set(instance.id, parsed);
+      return parsed;
+    }
   } catch (error: any) {
     if (error?.code !== 'ENOENT') {
       console.warn(`Failed to read performance cache for ${instance.id}:`, error);
     }
   }
-  return {
+  const initial: PerformanceCache = {
     version: 1,
     accumulated: {
       totalSessions: 0,
@@ -586,14 +596,39 @@ async function readPerformanceCache(instance: FerrumProxyInstance): Promise<Perf
     geo: {},
     updatedAt: new Date(0).toISOString(),
   };
+  performanceCacheByInstance.set(instance.id, initial);
+  return initial;
 }
 
 async function writePerformanceCache(instance: FerrumProxyInstance, cache: PerformanceCache) {
+  performanceCacheByInstance.set(instance.id, cache);
+  const existingTimer = performanceCacheFlushTimers.get(instance.id);
+  if (existingTimer) {
+    clearTimeout(existingTimer);
+    performanceCacheFlushTimers.delete(instance.id);
+  }
   await fs.mkdir(instance.dataDir, { recursive: true });
   const cachePath = performanceCachePath(instance);
   const temporaryPath = `${cachePath}.tmp`;
-  await fs.writeFile(temporaryPath, JSON.stringify(cache, null, 2), 'utf-8');
+  await fs.writeFile(temporaryPath, JSON.stringify(cache), 'utf-8');
   await fs.rename(temporaryPath, cachePath);
+}
+
+function schedulePerformanceCacheWrite(instance: FerrumProxyInstance, cache: PerformanceCache) {
+  performanceCacheByInstance.set(instance.id, cache);
+  if (performanceCacheFlushTimers.has(instance.id)) {
+    return;
+  }
+  const timer = setTimeout(() => {
+    performanceCacheFlushTimers.delete(instance.id);
+    const latest = performanceCacheByInstance.get(instance.id);
+    if (!latest) return;
+    writePerformanceCache(instance, latest).catch((err) => {
+      console.warn(`Failed to flush performance cache for ${instance.id}:`, err);
+    });
+  }, PERFORMANCE_CACHE_FLUSH_MS);
+  timer.unref?.();
+  performanceCacheFlushTimers.set(instance.id, timer);
 }
 
 function normalizeProtocolMetrics(value: unknown): ProtocolPerformanceSnapshot {
@@ -678,15 +713,28 @@ async function buildIpAnalytics(instance: FerrumProxyInstance, cache: Performanc
   }
   const byIp = aggregateConnectionIps(records, connections);
 
-  const unresolved = Array.from(byIp.keys()).filter((ip) => !cache.geo[ip]).slice(0, 3);
-  const resolved = await Promise.all(
-    unresolved.map(async (ip) => ({ ip, location: await resolveIpLocation(ip) }))
-  );
-  for (const result of resolved) {
-    cache.geo[result.ip] = result.location || {
-      ip: result.ip,
-      resolvedAt: new Date().toISOString(),
-    };
+  const unresolved = Array.from(byIp.keys())
+    .filter((ip) => !cache.geo[ip] && !pendingGeoResolutions.has(ip))
+    .slice(0, 3);
+  if (unresolved.length > 0) {
+    for (const ip of unresolved) {
+      pendingGeoResolutions.add(ip);
+    }
+    void Promise.all(
+      unresolved.map(async (ip) => {
+        try {
+          const location = await resolveIpLocation(ip);
+          cache.geo[ip] = location || {
+            ip,
+            resolvedAt: new Date().toISOString(),
+          };
+        } finally {
+          pendingGeoResolutions.delete(ip);
+        }
+      })
+    ).then(() => {
+      schedulePerformanceCacheWrite(instance, cache);
+    });
   }
 
   const topIps = Array.from(byIp.values())
@@ -743,7 +791,11 @@ function readCpuTimes() {
   return { idle, total };
 }
 
-async function collectHostLoad(): Promise<HostLoadSnapshot> {
+let cachedHostLoad: { snapshot: HostLoadSnapshot; updatedAt: number } | null = null;
+let inflightHostLoad: Promise<HostLoadSnapshot> | null = null;
+const HOST_LOAD_CACHE_TTL_MS = 2000;
+
+async function sampleHostLoad(): Promise<HostLoadSnapshot> {
   const first = readCpuTimes();
   await delay(800);
   const second = readCpuTimes();
@@ -774,6 +826,24 @@ async function collectHostLoad(): Promise<HostLoadSnapshot> {
     memoryFreeBytes: memoryFree,
     uptimeSeconds: Math.max(0, Math.floor(os.uptime())),
   };
+}
+
+async function collectHostLoad(): Promise<HostLoadSnapshot> {
+  const now = Date.now();
+  if (cachedHostLoad && now - cachedHostLoad.updatedAt < HOST_LOAD_CACHE_TTL_MS) {
+    return cachedHostLoad.snapshot;
+  }
+  if (!inflightHostLoad) {
+    inflightHostLoad = sampleHostLoad()
+      .then((snapshot) => {
+        cachedHostLoad = { snapshot, updatedAt: Date.now() };
+        return snapshot;
+      })
+      .finally(() => {
+        inflightHostLoad = null;
+      });
+  }
+  return cachedHostLoad ? cachedHostLoad.snapshot : inflightHostLoad;
 }
 
 function relayMatchesConfig(relayAddress: string, config: FerrumProxyConfig): boolean {
@@ -1155,9 +1225,13 @@ function pruneExpiredSecurityStates(now: number): void {
   }
 }
 
+const securityPruneTimer = setInterval(() => {
+  pruneExpiredSecurityStates(Date.now());
+}, 60_000);
+securityPruneTimer.unref?.();
+
 function consumeSecurityToken(clientKey: string, scope: SecurityScope): { allowed: boolean; retryAfterMs?: number } {
   const now = Date.now();
-  pruneExpiredSecurityStates(now);
 
   const policy = getRateLimitPolicy(scope);
   const state = getSecurityState(clientKey, now, policy.capacity);
@@ -1379,10 +1453,12 @@ wss.on('connection', (ws) => {
 });
 
 
+const MAX_WS_BUFFERED_BYTES = 1024 * 1024;
+
 function broadcast(message: any) {
   const data = JSON.stringify(message);
   clients.forEach((client) => {
-    if (client.readyState === WebSocket.OPEN) {
+    if (client.readyState === WebSocket.OPEN && client.bufferedAmount < MAX_WS_BUFFERED_BYTES) {
       client.send(data);
     }
   });
@@ -2391,7 +2467,7 @@ app.get('/api/instances/:id/performance', async (req, res) => {
     cache.lastRaw = { totalSessions, totalBytes, tcp, udp };
     cache.updatedAt = new Date().toISOString();
     const ipAnalytics = await buildIpAnalytics(instance, cache, !!config.savePlayerIP);
-    await writePerformanceCache(instance, cache);
+    schedulePerformanceCacheWrite(instance, cache);
     res.json({
       ...performance,
       totalSessions: cache.accumulated.totalSessions,

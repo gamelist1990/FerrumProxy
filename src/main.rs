@@ -2,6 +2,7 @@ mod bedrock;
 mod config;
 mod ddos_guard;
 mod discord;
+mod dns_cache;
 mod firewall;
 mod forwarded;
 mod http3;

@@ -1,20 +1,23 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tracing::warn;
 
 use crate::ddos_guard::{DdosGuard, DdosGuardSettings};
 use crate::ip_block::IpBlockList;
 use crate::webhook_queue::WebhookGroupNotifier;
 
-const BUFFER_TIMEOUT: Duration = Duration::from_secs(30);
+const BUFFER_TIMEOUT_MS: i64 = 30_000;
 const TIMESTAMP_TOLERANCE_MS: i64 = 30_000;
+const MAX_PENDING_CONNECTIONS: usize = 8_192;
+const MAX_CONNECTION_IP_RECORDS: usize = 16_384;
+const IP_FLUSH_DEBOUNCE: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy)]
 pub struct TimeoutSettings {
@@ -98,7 +101,11 @@ impl AppRuntime {
         timeouts: TimeoutSettings,
         ip_block: IpBlockList,
     ) -> Self {
-        let http_client = reqwest::Client::new();
+        let http_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             use_rest_api,
             webhooks,
@@ -263,27 +270,37 @@ pub struct ConnectionBuffer {
 
 impl ConnectionBuffer {
     pub async fn add_pending(&self, ip: String, port: u16, protocol: &'static str, target: String) {
+        let now = now_ms();
         let key = format!("{ip}:{port}:{protocol}");
-        self.pending.lock().await.insert(
-            key.clone(),
+        let mut guard = self.pending.lock().await;
+        if guard.len() >= 64 {
+            guard.retain(|_, pending| now.saturating_sub(pending.timestamp) <= BUFFER_TIMEOUT_MS);
+        }
+        if guard.len() >= MAX_PENDING_CONNECTIONS && !guard.contains_key(&key) {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, pending)| pending.timestamp)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(
+            key,
             PendingConnection {
                 ip,
                 port,
                 protocol,
-                timestamp: now_ms(),
+                timestamp: now,
                 target,
             },
         );
-
-        let pending = self.pending.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(BUFFER_TIMEOUT).await;
-            pending.lock().await.remove(&key);
-        });
     }
 
     pub async fn process_for_timestamp(&self, timestamp: i64) -> Vec<PendingConnection> {
+        let now = now_ms();
         let mut guard = self.pending.lock().await;
+        guard.retain(|_, pending| now.saturating_sub(pending.timestamp) <= BUFFER_TIMEOUT_MS);
         let keys = guard
             .iter()
             .filter_map(|(key, pending)| {
@@ -374,21 +391,36 @@ fn default_connection_count() -> u64 {
 /// Connection totals do not depend on a server reporting a player's username.
 #[derive(Clone)]
 pub struct ConnectionIpMapper {
-    records: Arc<Mutex<Vec<PlayerIpInfo>>>,
+    records: Arc<StdMutex<HashMap<(String, String), PlayerIpInfo>>>,
     file_path: PathBuf,
     enabled: bool,
+    dirty: Arc<AtomicBool>,
+    flush_notify: Arc<Notify>,
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl ConnectionIpMapper {
     pub fn new(file_path: PathBuf, enabled: bool) -> Self {
-        let mut records = Vec::<PlayerIpInfo>::new();
+        let mut records = HashMap::<(String, String), PlayerIpInfo>::new();
         if enabled {
             if file_path.exists() {
                 match std::fs::read_to_string(&file_path)
                     .map_err(anyhow::Error::from)
-                    .and_then(|text| Ok(serde_json::from_str(&text)?))
+                    .and_then(|text| Ok(serde_json::from_str::<Vec<PlayerIpInfo>>(&text)?))
                 {
-                    Ok(saved) => records = saved,
+                    Ok(saved) => {
+                        for entry in saved {
+                            let key = (entry.ip.clone(), entry.protocol.clone());
+                            records
+                                .entry(key)
+                                .and_modify(|existing| {
+                                    existing.connections =
+                                        existing.connections.saturating_add(entry.connections);
+                                    existing.last_seen = existing.last_seen.max(entry.last_seen);
+                                })
+                                .or_insert(entry);
+                        }
+                    }
                     Err(err) => warn!("failed to load connection IPs: {err:#}"),
                 }
             } else {
@@ -397,76 +429,137 @@ impl ConnectionIpMapper {
                 {
                     if let Ok(players) = serde_json::from_str::<Vec<PlayerIpRecord>>(&text) {
                         for entry in players.into_iter().flat_map(|player| player.ips) {
-                            if let Some(existing) = records.iter_mut().find(|existing| {
-                                existing.ip == entry.ip && existing.protocol == entry.protocol
-                            }) {
-                                existing.connections =
-                                    existing.connections.saturating_add(entry.connections);
-                                existing.last_seen = existing.last_seen.max(entry.last_seen);
-                            } else {
-                                records.push(entry);
-                            }
+                            let key = (entry.ip.clone(), entry.protocol.clone());
+                            records
+                                .entry(key)
+                                .and_modify(|existing| {
+                                    existing.connections =
+                                        existing.connections.saturating_add(entry.connections);
+                                    existing.last_seen = existing.last_seen.max(entry.last_seen);
+                                })
+                                .or_insert(entry);
                         }
                     }
                 }
             }
         }
-        Self {
-            records: Arc::new(Mutex::new(records)),
+        let mapper = Self {
+            records: Arc::new(StdMutex::new(records)),
             file_path,
             enabled,
+            dirty: Arc::new(AtomicBool::new(false)),
+            flush_notify: Arc::new(Notify::new()),
+            write_lock: Arc::new(Mutex::new(())),
+        };
+        if enabled {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let bg = mapper.clone();
+                handle.spawn(async move {
+                    loop {
+                        bg.flush_notify.notified().await;
+                        tokio::time::sleep(IP_FLUSH_DEBOUNCE).await;
+                        bg.flush().await;
+                    }
+                });
+            }
         }
+        mapper
     }
 
     pub async fn register_connection(&self, ip: String, protocol: &str) {
         if !self.enabled {
             return;
         }
-        // Keep the lock through persistence to prevent stale concurrent writes.
-        let mut records = self.records.lock().await;
-        if let Some(entry) = records
-            .iter_mut()
-            .find(|entry| entry.ip == ip && entry.protocol == protocol)
+        let now = now_ms();
         {
-            entry.connections = entry.connections.saturating_add(1);
-            entry.last_seen = now_ms();
-        } else {
-            records.push(PlayerIpInfo {
-                ip,
-                protocol: protocol.to_string(),
-                last_seen: now_ms(),
-                connections: 1,
-            });
+            let mut records = self.records.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (ip.clone(), protocol.to_string());
+            if let Some(entry) = records.get_mut(&key) {
+                entry.connections = entry.connections.saturating_add(1);
+                entry.last_seen = now;
+            } else {
+                if records.len() >= MAX_CONNECTION_IP_RECORDS {
+                    if let Some(oldest_key) = records
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.last_seen)
+                        .map(|(k, _)| k.clone())
+                    {
+                        records.remove(&oldest_key);
+                    }
+                }
+                records.insert(
+                    key,
+                    PlayerIpInfo {
+                        ip,
+                        protocol: protocol.to_string(),
+                        last_seen: now,
+                        connections: 1,
+                    },
+                );
+            }
         }
-        if let Err(err) = write_ip_records(&self.file_path, &*records).await {
+        if !self.dirty.swap(true, Ordering::AcqRel) {
+            self.flush_notify.notify_one();
+        }
+    }
+
+    pub async fn flush(&self) {
+        if !self.enabled || !self.dirty.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let _guard = self.write_lock.lock().await;
+        let snapshot: Vec<PlayerIpInfo> = {
+            let records = self.records.lock().unwrap_or_else(|e| e.into_inner());
+            records.values().cloned().collect()
+        };
+        if let Err(err) = write_ip_records(&self.file_path, &snapshot).await {
+            self.dirty.store(true, Ordering::Release);
             warn!("failed to save connection IPs: {err:#}");
         }
     }
 }
 
 async fn write_ip_records(path: &std::path::Path, records: &impl Serialize) -> Result<()> {
-    let text = serde_json::to_string_pretty(records)?;
+    let bytes = serde_json::to_vec(records)?;
     let temporary = path.with_extension("json.tmp");
-    tokio::fs::write(&temporary, text).await?;
+    tokio::fs::write(&temporary, bytes).await?;
     tokio::fs::rename(&temporary, path).await?;
     Ok(())
 }
 
 #[derive(Clone)]
 pub struct PlayerIpMapper {
-    records: Arc<Mutex<HashMap<String, PlayerIpRecord>>>,
+    records: Arc<StdMutex<HashMap<String, PlayerIpRecord>>>,
     file_path: PathBuf,
     enabled: bool,
+    dirty: Arc<AtomicBool>,
+    flush_notify: Arc<Notify>,
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl PlayerIpMapper {
     pub fn new(file_path: PathBuf, enabled: bool) -> Self {
         let mapper = Self {
-            records: Arc::new(Mutex::new(HashMap::new())),
+            records: Arc::new(StdMutex::new(HashMap::new())),
             file_path,
             enabled,
+            dirty: Arc::new(AtomicBool::new(false)),
+            flush_notify: Arc::new(Notify::new()),
+            write_lock: Arc::new(Mutex::new(())),
         };
         mapper.load_sync();
+        if enabled {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let bg = mapper.clone();
+                handle.spawn(async move {
+                    loop {
+                        bg.flush_notify.notified().await;
+                        tokio::time::sleep(IP_FLUSH_DEBOUNCE).await;
+                        bg.flush().await;
+                    }
+                });
+            }
+        }
         mapper
     }
 
@@ -475,37 +568,57 @@ impl PlayerIpMapper {
             return;
         }
 
-        let mut guard = self.records.lock().await;
-        let record = guard
-            .entry(username.to_string())
-            .or_insert_with(|| PlayerIpRecord {
-                username: username.to_string(),
-                ips: Vec::new(),
-            });
         let now = now_ms();
-        if let Some(existing) = record
-            .ips
-            .iter_mut()
-            .find(|entry| entry.ip == ip && entry.protocol == protocol)
         {
-            existing.last_seen = now;
-            existing.connections = existing.connections.saturating_add(1);
-        } else {
-            record.ips.push(PlayerIpInfo {
-                ip,
-                protocol: protocol.to_string(),
-                last_seen: now,
-                connections: 1,
-            });
+            let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
+            let record = guard
+                .entry(username.to_string())
+                .or_insert_with(|| PlayerIpRecord {
+                    username: username.to_string(),
+                    ips: Vec::new(),
+                });
+            if let Some(existing) = record
+                .ips
+                .iter_mut()
+                .find(|entry| entry.ip == ip && entry.protocol == protocol)
+            {
+                existing.last_seen = now;
+                existing.connections = existing.connections.saturating_add(1);
+            } else {
+                record.ips.push(PlayerIpInfo {
+                    ip,
+                    protocol: protocol.to_string(),
+                    last_seen: now,
+                    connections: 1,
+                });
+            }
         }
-        let records = guard.values().cloned().collect::<Vec<_>>();
+        if !self.dirty.swap(true, Ordering::AcqRel) {
+            self.flush_notify.notify_one();
+        }
+    }
+
+    pub async fn flush(&self) {
+        if !self.enabled || !self.dirty.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let _guard = self.write_lock.lock().await;
+        let records = {
+            let guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
+            guard.values().cloned().collect::<Vec<_>>()
+        };
         if let Err(err) = write_ip_records(&self.file_path, &records).await {
+            self.dirty.store(true, Ordering::Release);
             warn!("failed to save player IPs: {err:#}");
         }
     }
 
     pub async fn get_player_ips(&self, username: &str) -> Option<PlayerIpRecord> {
-        self.records.lock().await.get(username).cloned()
+        self.records
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(username)
+            .cloned()
     }
 
     fn load_sync(&self) {
@@ -571,6 +684,7 @@ pub(crate) mod ip_tests {
         while let Some(result) = tasks.join_next().await {
             result.unwrap();
         }
+        mapper.flush().await;
         assert_eq!(read_connections(&path)[0].connections, 20);
         let reloaded = ConnectionIpMapper::new(path.clone(), true);
         reloaded
@@ -579,10 +693,13 @@ pub(crate) mod ip_tests {
         reloaded
             .register_connection("203.0.113.1".into(), "TCP")
             .await;
+        reloaded.flush().await;
         let records = read_connections(&path);
-        assert_eq!(records[0].connections, 21);
-        assert_eq!(records[1].connections, 1);
-        assert!(records[0].last_seen > 0);
+        let udp = records.iter().find(|r| r.protocol == "UDP").unwrap();
+        let tcp = records.iter().find(|r| r.protocol == "TCP").unwrap();
+        assert_eq!(udp.connections, 21);
+        assert_eq!(tcp.connections, 1);
+        assert!(udp.last_seen > 0);
         std::fs::remove_dir_all(directory).unwrap();
     }
 
@@ -590,9 +707,9 @@ pub(crate) mod ip_tests {
     async fn disabled_ip_saving_creates_no_file() {
         let directory = temporary_directory();
         let path = directory.join("connectionIP.json");
-        ConnectionIpMapper::new(path.clone(), false)
-            .register_connection("203.0.113.1".into(), "TCP")
-            .await;
+        let mapper = ConnectionIpMapper::new(path.clone(), false);
+        mapper.register_connection("203.0.113.1".into(), "TCP").await;
+        mapper.flush().await;
         assert!(!path.exists());
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -614,6 +731,7 @@ pub(crate) mod ip_tests {
         while let Some(result) = tasks.join_next().await {
             result.unwrap();
         }
+        mapper.flush().await;
         let reloaded = PlayerIpMapper::new(path, true);
         let record = reloaded.get_player_ips("Alex").await.unwrap();
         assert_eq!(record.ips[0].connections, 8);
@@ -629,13 +747,13 @@ pub(crate) mod ip_tests {
             {"username":"Steve","ips":[{"ip":"203.0.113.1","protocol":"UDP","lastSeen":2}]}
         ]"#).unwrap();
         let path = directory.join("connectionIP.json");
-        ConnectionIpMapper::new(path.clone(), true)
-            .register_connection("203.0.113.1".into(), "UDP")
-            .await;
+        let m1 = ConnectionIpMapper::new(path.clone(), true);
+        m1.register_connection("203.0.113.1".into(), "UDP").await;
+        m1.flush().await;
         assert_eq!(read_connections(&path)[0].connections, 5);
-        ConnectionIpMapper::new(path.clone(), true)
-            .register_connection("203.0.113.1".into(), "UDP")
-            .await;
+        let m2 = ConnectionIpMapper::new(path.clone(), true);
+        m2.register_connection("203.0.113.1".into(), "UDP").await;
+        m2.flush().await;
         assert_eq!(read_connections(&path)[0].connections, 6);
         std::fs::remove_dir_all(directory).unwrap();
     }

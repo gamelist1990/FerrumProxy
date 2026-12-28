@@ -98,10 +98,31 @@ pub fn classify_link_profile(rtt_us: u32, rttvar_us: u32, total_retrans: u32) ->
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct AdaptiveLinkState {
+    pub profile: LinkProfile,
+    prev_total_retrans: u32,
+    initialized: bool,
+}
+
+impl Default for AdaptiveLinkState {
+    fn default() -> Self {
+        Self {
+            profile: LinkProfile::Fast,
+            prev_total_retrans: 0,
+            initialized: false,
+        }
+    }
+}
+
 /// Inspects kernel `TCP_INFO` on a client-facing game socket and dynamically
 /// tightens `TCP_NOTSENT_LOWAT` and `TCP_MAXSEG` for mobile, DSL/PPPoE, and
-/// slow/lossy links so chunk bursts never inflate player ping.
-pub fn adapt_client_tcp_for_link_quality(stream_fd: i32, current: LinkProfile) -> LinkProfile {
+/// slow/lossy links using **interval delta retransmits** (not cumulative totals)
+/// so transient loss on long-lived sessions does not permanently throttle the link.
+pub fn adapt_client_tcp_for_link_quality(
+    stream_fd: i32,
+    state: &mut AdaptiveLinkState,
+) -> LinkProfile {
     #[cfg(target_os = "linux")]
     {
         let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
@@ -116,11 +137,19 @@ pub fn adapt_client_tcp_for_link_quality(stream_fd: i32, current: LinkProfile) -
             )
         };
         if rc != 0 {
-            return current;
+            return state.profile;
         }
-        let next = classify_link_profile(info.tcpi_rtt, info.tcpi_rttvar, info.tcpi_total_retrans);
-        if next == current {
-            return current;
+        let delta_retrans = if state.initialized {
+            info.tcpi_total_retrans.saturating_sub(state.prev_total_retrans)
+        } else {
+            state.initialized = true;
+            0
+        };
+        state.prev_total_retrans = info.tcpi_total_retrans;
+
+        let next = classify_link_profile(info.tcpi_rtt, info.tcpi_rttvar, delta_retrans);
+        if next == state.profile {
+            return state.profile;
         }
         match next {
             LinkProfile::Fast => {
@@ -171,19 +200,21 @@ pub fn adapt_client_tcp_for_link_quality(stream_fd: i32, current: LinkProfile) -
             }
         }
         debug!(
-            "Adaptive TCP profile {:?} -> {:?} (rtt={}ms, rttvar={}ms, retrans={})",
-            current,
+            "Adaptive TCP profile {:?} -> {:?} (rtt={}ms, rttvar={}ms, delta_retrans={}, total_retrans={})",
+            state.profile,
             next,
             info.tcpi_rtt / 1000,
             info.tcpi_rttvar / 1000,
+            delta_retrans,
             info.tcpi_total_retrans
         );
+        state.profile = next;
         next
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = stream_fd;
-        current
+        state.profile
     }
 }
 
@@ -222,14 +253,17 @@ pub fn apply_tcp_low_latency(stream: &TcpStream, interactive: bool, context: &st
 
     // Mark only interactive game sockets with IPTOS_LOWDELAY (0x10) so Linux
     // `sch_fq` schedules game packets in Priority Band 0 ahead of HTTP/bulk traffic.
-    if interactive {
-        use socket2::SockRef;
-        let sock = SockRef::from(stream);
-        if let Ok(local) = stream.local_addr() {
-            if local.is_ipv4() {
-                if let Err(err) = sock.set_tos(IPTOS_LOWDELAY) {
-                    debug!("Failed to set IP_TOS lowdelay for {context}: {err}");
-                }
+    let local_addr = if interactive {
+        stream.local_addr().ok()
+    } else {
+        None
+    };
+    if let Some(local) = local_addr {
+        if local.is_ipv4() {
+            use socket2::SockRef;
+            let sock = SockRef::from(stream);
+            if let Err(err) = sock.set_tos(IPTOS_LOWDELAY) {
+                debug!("Failed to set IP_TOS lowdelay for {context}: {err}");
             }
         }
     }
@@ -250,10 +284,8 @@ pub fn apply_tcp_low_latency(stream: &TcpStream, interactive: bool, context: &st
             // linear retransmit timeouts prevent 200-1000ms stalls on mobile/DSL loss.
             set_linux_sockopt_i32(fd, libc::IPPROTO_TCP, libc::TCP_THIN_LINEAR_TIMEOUTS, 1, "TCP_THIN_LINEAR_TIMEOUTS", context);
             set_linux_sockopt_i32(fd, libc::IPPROTO_TCP, libc::TCP_THIN_DUPACK, 1, "TCP_THIN_DUPACK", context);
-            if let Ok(local) = stream.local_addr() {
-                if local.is_ipv6() {
-                    set_linux_sockopt_i32(fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS, IPTOS_LOWDELAY as i32, "IPV6_TCLASS", context);
-                }
+            if local_addr.is_some_and(|local| local.is_ipv6()) {
+                set_linux_sockopt_i32(fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS, IPTOS_LOWDELAY as i32, "IPV6_TCLASS", context);
             }
         }
     }

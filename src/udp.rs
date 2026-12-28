@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use tokio::net::{lookup_host, UdpSocket};
+use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tracing::{debug, error, info, warn};
@@ -487,7 +487,8 @@ async fn handle_datagram(
         return Ok(());
     }
 
-    let has_active_session = sessions.lock().unwrap().contains_key(&peer);
+    let existing_session = { sessions.lock().unwrap().get(&peer).cloned() };
+    let has_active_session = existing_session.is_some();
     if let Err(reason) = runtime.ddos_guard.udp_datagram_allowed_for_session(
         original_client.ip(),
         payload.len(),
@@ -542,17 +543,22 @@ async fn handle_datagram(
         }
     }
 
-    let is_new_conn = rule.uses_raknet_udp() && is_open_connection_request_1(&payload);
-    let session = obtain_session(
-        &server,
-        &sessions,
-        &rule,
-        &runtime,
-        Arc::clone(&shared_pong),
-        peer,
-        is_new_conn,
-    )
-    .await?;
+    let is_new_conn = rule.uses_raknet_udp() && is_open_connection_request_1(payload);
+    let session = match existing_session {
+        Some(existing) if !is_new_conn => existing,
+        _ => {
+            obtain_session(
+                server,
+                sessions,
+                rule,
+                runtime,
+                Arc::clone(shared_pong),
+                peer,
+                is_new_conn,
+            )
+            .await?
+        }
+    };
 
     if rule.uses_raknet_udp() {
         session.record_raknet_stage(peer, "client->server", payload, Some("client"));
@@ -585,10 +591,17 @@ async fn handle_datagram(
     }
 
     // Exclude server-list pings from connection records and login matching.
+    // Spawn off the recvmmsg hot loop so notification / IP-mapper work never
+    // stalls subsequent datagrams in the batch.
     if (!rule.uses_raknet_udp() || !is_offline_ping(payload))
         && !session.notified.swap(true, Ordering::Relaxed)
     {
-        maybe_notify_connect(&runtime, &rule, &session, original_client).await;
+        let rt = Arc::clone(runtime);
+        let rl = Arc::clone(rule);
+        let sess = Arc::clone(&session);
+        tokio::spawn(async move {
+            maybe_notify_connect(&rt, &rl, &sess, original_client).await;
+        });
     }
 
     Ok(())
@@ -676,43 +689,62 @@ async fn obtain_session(
 
     apply_udp_buffer_sizes(&socket, "udp upstream session");
 
-    let mut guard = sessions.lock().unwrap();
-    if let Some(existing) = guard.get(&peer) {
-        return Ok(Arc::clone(existing));
+    const MAX_UDP_SESSIONS_PER_WORKER: usize = 8_192;
+    let mut evicted: Option<Arc<UdpSession>> = None;
+    {
+        let mut guard = sessions.lock().unwrap();
+        if let Some(existing) = guard.get(&peer) {
+            return Ok(Arc::clone(existing));
+        }
+
+        if guard.len() >= MAX_UDP_SESSIONS_PER_WORKER {
+            if let Some(oldest_peer) = guard
+                .iter()
+                .max_by_key(|(_, s)| s.ms_since_last_activity())
+                .map(|(p, _)| *p)
+            {
+                evicted = guard.remove(&oldest_peer);
+            }
+        }
+
+        let target_count = rule.targets_for(Protocol::Udp).len();
+        let session = Arc::new(UdpSession {
+            socket: Arc::clone(&socket),
+            active_target_index: AtomicUsize::new(0),
+            header_sent: AtomicBool::new(false),
+            notified: AtomicBool::new(false),
+            diagnostic_seen: AtomicUsize::new(0),
+            diagnostic_sent: AtomicU64::new(0),
+            diagnostic_received: AtomicU64::new(0),
+            established: AtomicBool::new(false),
+            established_at_ms: AtomicU64::new(0),
+            raknet_stage: AtomicUsize::new(RAKNET_STAGE_NEW),
+            recv_task: StdMutex::new(None),
+            session_start: Instant::now(),
+            last_activity_ms: AtomicU64::new(0),
+            primary_target: OnceLock::new(),
+            resolved_targets: StdMutex::new(vec![None; target_count]),
+        });
+        runtime.metrics.udp_session_opened();
+
+        let handle = spawn_backend_recv(
+            Arc::clone(&session),
+            Arc::clone(server),
+            Arc::clone(sessions),
+            Arc::clone(rule),
+            Arc::clone(runtime),
+            shared_pong,
+            peer,
+        );
+        *session.recv_task.lock().unwrap() = Some(handle);
+        guard.insert(peer, Arc::clone(&session));
+        drop(guard);
+        if let Some(old) = evicted {
+            old.abort_recv_task();
+            runtime.metrics.udp_session_closed();
+        }
+        return Ok(session);
     }
-
-    let target_count = rule.targets_for(Protocol::Udp).len();
-    let session = Arc::new(UdpSession {
-        socket: Arc::clone(&socket),
-        active_target_index: AtomicUsize::new(0),
-        header_sent: AtomicBool::new(false),
-        notified: AtomicBool::new(false),
-        diagnostic_seen: AtomicUsize::new(0),
-        diagnostic_sent: AtomicU64::new(0),
-        diagnostic_received: AtomicU64::new(0),
-        established: AtomicBool::new(false),
-        established_at_ms: AtomicU64::new(0),
-        raknet_stage: AtomicUsize::new(RAKNET_STAGE_NEW),
-        recv_task: StdMutex::new(None),
-        session_start: Instant::now(),
-        last_activity_ms: AtomicU64::new(0),
-        primary_target: OnceLock::new(),
-        resolved_targets: StdMutex::new(vec![None; target_count]),
-    });
-    runtime.metrics.udp_session_opened();
-
-    let handle = spawn_backend_recv(
-        Arc::clone(&session),
-        Arc::clone(server),
-        Arc::clone(sessions),
-        Arc::clone(rule),
-        Arc::clone(runtime),
-        shared_pong,
-        peer,
-    );
-    *session.recv_task.lock().unwrap() = Some(handle);
-    guard.insert(peer, Arc::clone(&session));
-    Ok(session)
 }
 
 #[allow(dead_code)]
@@ -1197,10 +1229,22 @@ async fn send_to_target(
             );
         }
 
-        session.socket.send_to(&out, target_addr).await?;
+        match session.socket.try_send_to(&out, target_addr) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                session.socket.send_to(&out, target_addr).await?;
+            }
+            Err(err) => return Err(err.into()),
+        }
         out.len()
     } else {
-        session.socket.send_to(payload, target_addr).await?;
+        match session.socket.try_send_to(payload, target_addr) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                session.socket.send_to(payload, target_addr).await?;
+            }
+            Err(err) => return Err(err.into()),
+        }
         payload.len()
     };
     runtime.metrics.udp_client_to_target_bytes(bytes_sent);
@@ -1217,15 +1261,7 @@ async fn send_to_target(
 }
 
 async fn resolve_target_addr(host: &str, port: u16) -> Result<SocketAddr> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, port));
-    }
-    let mut addrs = lookup_host((host, port))
-        .await
-        .with_context(|| format!("failed to resolve {host}:{port}"))?;
-    addrs
-        .next()
-        .with_context(|| format!("no addresses returned for {host}:{port}"))
+    crate::dns_cache::resolve_first_cached(host, port).await
 }
 
 #[cfg(test)]
@@ -1287,6 +1323,8 @@ mod tests {
                     .await?;
                     receive(&backend).await?;
                 }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                runtime.connection_ip_mapper.flush().await;
                 let records = ip_tests::read_connections(&path);
                 assert_eq!(
                     records[0].connections, 1,
@@ -1304,6 +1342,8 @@ mod tests {
                 )
                 .await?;
                 receive(&backend).await?;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                runtime.connection_ip_mapper.flush().await;
                 assert_eq!(ip_tests::read_connections(&path)[0].connections, 2);
                 close_session(&sessions, &runtime, peer).await;
                 std::fs::remove_dir_all(directory)?;

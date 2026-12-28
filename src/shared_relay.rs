@@ -23,9 +23,10 @@ use crate::runtime::AppRuntime;
 use crate::tcp_tuning::{apply_tcp_keepalive, apply_tcp_nodelay};
 use crate::token_security::hash_token;
 
-// Match the large application frames used by the TCP tunnel clients so a
-// single frame is not needlessly split into dozens of relay iterations.
-const BUFFER_SIZE: usize = 1024 * 1024;
+// 64 KiB per direction keeps relay throughput high without pinning 2 MiB per idle connection.
+const BUFFER_SIZE: usize = 64 * 1024;
+const MAX_UDP_FRAME_ADDR_LEN: usize = 128;
+const MAX_UDP_FRAME_PAYLOAD_LEN: usize = 65_535;
 
 pub struct SharedRelayState {
     pub config: SharedServiceConfig,
@@ -305,37 +306,64 @@ async fn shared_service_auth_config(
     state: &Arc<SharedRelayState>,
     fallback: &SharedServiceConfig,
 ) -> SharedServiceConfig {
-    let Some(config_path) = state.config_path.as_ref() else {
+    use std::sync::{Mutex as StdMutex, OnceLock};
+    type AuthCache = (PathBuf, std::time::SystemTime, u64, SharedServiceConfig);
+    static AUTH_CACHE: OnceLock<StdMutex<Option<AuthCache>>> = OnceLock::new();
+
+    let Some(config_path) = state.config_path.clone() else {
         return fallback.clone();
     };
+    let fallback_clone = fallback.clone();
 
-    match ProxyConfig::load(config_path) {
-        Ok(proxy_config) => {
-            if let Some(shared_service) = proxy_config.shared_service {
-                debug!(
-                    "Reloaded shared relay auth config from {}: allow_anonymous={}, legacy_tokens={}, tokens={}",
-                    config_path.display(),
-                    shared_service.allow_anonymous,
-                    shared_service.auth_tokens.len(),
-                    shared_service.tokens.len()
-                );
-                shared_service
-            } else {
-                debug!(
-                    "Shared relay auth reload skipped because {} has no sharedService section",
-                    config_path.display()
-                );
-                fallback.clone()
+    let loaded = tokio::task::spawn_blocking(move || {
+        let meta = std::fs::metadata(&config_path).ok();
+        let stamp = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok().map(|t| (t, m.len())));
+        let cache = AUTH_CACHE.get_or_init(|| StdMutex::new(None));
+        if let Some((mtime, len)) = stamp {
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_path, cached_mtime, cached_len, cached_cfg)) = guard.as_ref() {
+                if *cached_path == config_path && *cached_mtime == mtime && *cached_len == len {
+                    return cached_cfg.clone();
+                }
             }
         }
-        Err(err) => {
-            debug!(
-                "Shared relay auth reload failed from {}: {err:#}; using startup config",
-                config_path.display()
-            );
-            fallback.clone()
+        match ProxyConfig::load(&config_path) {
+            Ok(proxy_config) => {
+                if let Some(shared_service) = proxy_config.shared_service {
+                    debug!(
+                        "Reloaded shared relay auth config from {}: allow_anonymous={}, legacy_tokens={}, tokens={}",
+                        config_path.display(),
+                        shared_service.allow_anonymous,
+                        shared_service.auth_tokens.len(),
+                        shared_service.tokens.len()
+                    );
+                    if let Some((mtime, len)) = stamp {
+                        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                        *guard = Some((config_path, mtime, len, shared_service.clone()));
+                    }
+                    shared_service
+                } else {
+                    debug!(
+                        "Shared relay auth reload skipped because {} has no sharedService section",
+                        config_path.display()
+                    );
+                    fallback_clone
+                }
+            }
+            Err(err) => {
+                debug!(
+                    "Shared relay auth reload failed from {}: {err:#}; using startup config",
+                    config_path.display()
+                );
+                fallback_clone
+            }
         }
-    }
+    })
+    .await;
+
+    loaded.unwrap_or_else(|_| fallback.clone())
 }
 
 async fn handle_connect(
@@ -1701,11 +1729,12 @@ where
 {
     let remote = remote_addr.to_string();
     let remote_bytes = remote.as_bytes();
-    writer.write_u16(remote_bytes.len() as u16).await?;
-    writer.write_all(remote_bytes).await?;
-    writer.write_u32(payload.len() as u32).await?;
-    writer.write_all(payload).await?;
-    writer.flush().await?;
+    let mut frame = Vec::with_capacity(2 + remote_bytes.len() + 4 + payload.len());
+    frame.extend_from_slice(&(remote_bytes.len() as u16).to_be_bytes());
+    frame.extend_from_slice(remote_bytes);
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(payload);
+    writer.write_all(&frame).await?;
     Ok(())
 }
 
@@ -1714,11 +1743,17 @@ where
     R: AsyncReadExt + Unpin,
 {
     let addr_len = reader.read_u16().await? as usize;
+    if addr_len == 0 || addr_len > MAX_UDP_FRAME_ADDR_LEN {
+        anyhow::bail!("invalid UDP frame address length: {addr_len}");
+    }
     let mut addr_bytes = vec![0u8; addr_len];
     reader.read_exact(&mut addr_bytes).await?;
     let addr_text = String::from_utf8(addr_bytes)?;
     let remote_addr = addr_text.parse::<SocketAddr>()?;
     let payload_len = reader.read_u32().await? as usize;
+    if payload_len > MAX_UDP_FRAME_PAYLOAD_LEN {
+        anyhow::bail!("UDP frame payload length exceeds limit: {payload_len}");
+    }
     let mut payload = vec![0u8; payload_len];
     reader.read_exact(&mut payload).await?;
     Ok((remote_addr, payload))
@@ -1894,13 +1929,13 @@ async fn start_udp_relay_port(
 
         let tunnel = state.udp_tunnels.lock().await.get(&port).cloned();
         if let Some(tunnel) = tunnel {
-            let _ = tunnel
-                .send(UdpRelayPacket {
-                    remote_addr,
-                    destination_addr: local_addr,
-                    payload: buf[..len].to_vec(),
-                })
-                .await;
+            if let Err(err) = tunnel.try_send(UdpRelayPacket {
+                remote_addr,
+                destination_addr: local_addr,
+                payload: buf[..len].to_vec(),
+            }) {
+                debug!("Dropped UDP datagram on port {port} (tunnel backpressure/closed): {err}");
+            }
         } else {
             debug!(
                 "Dropped UDP datagram on {} because no client tunnel is ready",

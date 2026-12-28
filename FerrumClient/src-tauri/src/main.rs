@@ -1442,6 +1442,7 @@ fn run_udp_tunnel(
                 .bytes_in
                 .fetch_add(payload.len() as u64, Ordering::Relaxed);
 
+            #[cfg(debug_assertions)]
             eprintln!(
                 "[UDP] Received from relay: {} bytes from {}",
                 payload.len(),
@@ -1477,11 +1478,13 @@ fn run_udp_tunnel(
                         {
                             match local_reader.recv_from(&mut response) {
                                 Ok((len, from)) => {
+                                    #[cfg(debug_assertions)]
                                     eprintln!(
                                         "[UDP] Received from local: {} bytes from {}",
                                         len, from
                                     );
                                     if from != local_target_addr {
+                                        #[cfg(debug_assertions)]
                                         eprintln!(
                                         "[UDP] Ignored local UDP response from unexpected source: {}",
                                         from
@@ -1504,6 +1507,7 @@ fn run_udp_tunnel(
                                             stats
                                                 .bytes_out
                                                 .fetch_add(len as u64, Ordering::Relaxed);
+                                            #[cfg(debug_assertions)]
                                             eprintln!(
                                             "[UDP] Forwarded response to relay: {} bytes for {}",
                                             len, remote_addr
@@ -1538,7 +1542,10 @@ fn run_udp_tunnel(
             };
 
             match local.send_to(&payload, local_target_addr) {
-                Ok(sent) => eprintln!("[UDP] Sent to local service: {} bytes", sent),
+                Ok(_sent) => {
+                    #[cfg(debug_assertions)]
+                    eprintln!("[UDP] Sent to local service: {} bytes", _sent);
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
                 Err(err) if err.kind() == std::io::ErrorKind::TimedOut => continue,
                 Err(err) => {
@@ -1553,6 +1560,9 @@ fn run_udp_tunnel(
     result
 }
 
+const MAX_UDP_FRAME_ADDR_LEN: usize = 128;
+const MAX_UDP_FRAME_PAYLOAD_LEN: usize = 65_535;
+
 fn write_udp_frame_blocking(
     stream: &mut TcpStream,
     remote_addr: SocketAddr,
@@ -1560,16 +1570,12 @@ fn write_udp_frame_blocking(
 ) -> Result<(), String> {
     let remote = remote_addr.to_string();
     let remote_bytes = remote.as_bytes();
-    stream
-        .write_all(&(remote_bytes.len() as u16).to_be_bytes())
-        .map_err(|err| err.to_string())?;
-    stream
-        .write_all(remote_bytes)
-        .map_err(|err| err.to_string())?;
-    stream
-        .write_all(&(payload.len() as u32).to_be_bytes())
-        .map_err(|err| err.to_string())?;
-    stream.write_all(payload).map_err(|err| err.to_string())?;
+    let mut frame = Vec::with_capacity(2 + remote_bytes.len() + 4 + payload.len());
+    frame.extend_from_slice(&(remote_bytes.len() as u16).to_be_bytes());
+    frame.extend_from_slice(remote_bytes);
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(payload);
+    stream.write_all(&frame).map_err(|err| err.to_string())?;
     stream.flush().map_err(|err| err.to_string())
 }
 
@@ -1577,6 +1583,12 @@ fn read_udp_frame_blocking(stream: &mut TcpStream) -> std::io::Result<(SocketAdd
     let mut addr_len = [0u8; 2];
     stream.read_exact(&mut addr_len)?;
     let addr_len = u16::from_be_bytes(addr_len) as usize;
+    if addr_len == 0 || addr_len > MAX_UDP_FRAME_ADDR_LEN {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid UDP frame address length: {addr_len}"),
+        ));
+    }
     let mut addr_bytes = vec![0u8; addr_len];
     stream.read_exact(&mut addr_bytes)?;
     let addr_text = String::from_utf8(addr_bytes).map_err(std::io::Error::other)?;
@@ -1586,6 +1598,12 @@ fn read_udp_frame_blocking(stream: &mut TcpStream) -> std::io::Result<(SocketAdd
     let mut payload_len = [0u8; 4];
     stream.read_exact(&mut payload_len)?;
     let payload_len = u32::from_be_bytes(payload_len) as usize;
+    if payload_len > MAX_UDP_FRAME_PAYLOAD_LEN {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("UDP frame payload exceeds maximum size: {payload_len}"),
+        ));
+    }
     let mut payload = vec![0u8; payload_len];
     stream.read_exact(&mut payload)?;
     Ok((remote_addr, payload))

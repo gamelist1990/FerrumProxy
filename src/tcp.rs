@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::task::{Context as TaskContext, Poll};
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::net::{lookup_host, TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_rustls::rustls::pki_types::ServerName;
@@ -27,7 +27,9 @@ use crate::proxy_protocol::{build_proxy_v2_header, parse_proxy_chain};
 use crate::runtime::{AppRuntime, PerformanceMetrics};
 use crate::tcp_tuning::apply_tcp_low_latency;
 #[cfg(target_os = "linux")]
-use crate::tcp_tuning::{adapt_client_tcp_for_link_quality, rearm_tcp_quickack, LinkProfile};
+use crate::tcp_tuning::{
+    adapt_client_tcp_for_link_quality, rearm_tcp_quickack, AdaptiveLinkState,
+};
 use crate::tls_config::{certificate_stamp, resolve_tls_acceptor};
 
 mod trusted_http;
@@ -123,13 +125,34 @@ pub async fn start_tcp_proxy(
 
     loop {
         let (client, client_addr) = tokio::select! {
-            accepted = listener.accept() => accepted?,
+            accepted = listener.accept() => match accepted {
+                Ok(pair) => pair,
+                Err(err) => {
+                    warn!("TCP accept error on {bind}: {err}; backing off briefly");
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    continue;
+                }
+            },
             _ = certificate_reload.tick(), if tls_acceptor.is_some() => {
-                let stamp=certificate_stamp(rule.https.as_ref());
-                if stamp.is_some() && stamp != tls_stamp {
-                    match resolve_tls_acceptor(rule.https.as_ref()) {
-                        Ok(Some(acceptor)) => { tls_acceptor=Some(acceptor);tls_stamp=stamp;info!("Reloaded renewed HTTPS certificate on {bind}"); }
-                        Ok(None) => {},
+                let https_cfg = rule.https.clone();
+                let prev_stamp = tls_stamp;
+                let reload_res = tokio::task::spawn_blocking(move || {
+                    let stamp = certificate_stamp(https_cfg.as_ref());
+                    if stamp.is_some() && stamp != prev_stamp {
+                        Some((stamp, resolve_tls_acceptor(https_cfg.as_ref())))
+                    } else {
+                        None
+                    }
+                })
+                .await;
+                if let Ok(Some((stamp, acceptor_res))) = reload_res {
+                    match acceptor_res {
+                        Ok(Some(acceptor)) => {
+                            tls_acceptor = Some(acceptor);
+                            tls_stamp = stamp;
+                            info!("Reloaded renewed HTTPS certificate on {bind}");
+                        }
+                        Ok(None) => {}
                         Err(error) => warn!("Keeping active HTTPS certificate on {bind}: {error:#}"),
                     }
                 }
@@ -158,11 +181,16 @@ pub async fn start_tcp_proxy(
         tokio::spawn(async move {
             let _tcp_ddos_permit = tcp_ddos_permit;
             let client: Result<ProxyStream> = match tls_acceptor {
-                Some(acceptor) => acceptor
-                    .accept(client)
-                    .await
-                    .map(|stream| ProxyStream::Tls(Box::new(stream) as BoxedStream))
-                    .map_err(Into::into),
+                Some(acceptor) => match timeout(
+                    runtime.timeouts.initial_client_data,
+                    acceptor.accept(client),
+                )
+                .await
+                {
+                    Ok(Ok(stream)) => Ok(ProxyStream::Tls(Box::new(stream) as BoxedStream)),
+                    Ok(Err(err)) => Err(err.into()),
+                    Err(_) => Err(anyhow::anyhow!("TLS handshake timed out")),
+                },
                 None => Ok(ProxyStream::Plain(client)),
             };
             let result = match client {
@@ -406,15 +434,7 @@ async fn handle_client(
 }
 
 async fn resolve_target_addr(host: &str, port: u16) -> Result<SocketAddr> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, port));
-    }
-    let mut addrs = lookup_host((host, port))
-        .await
-        .with_context(|| format!("failed to resolve {host}:{port}"))?;
-    addrs
-        .next()
-        .with_context(|| format!("no addresses returned for {host}:{port}"))
+    crate::dns_cache::resolve_first_cached(host, port).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -639,13 +659,13 @@ async fn splice_loop(
     let flags = libc::SPLICE_F_MOVE | libc::SPLICE_F_NONBLOCK;
     let adapt_client_link =
         direction == Direction::TargetToClient && buf_size == GAME_RELAY_BUFFER_SIZE;
-    let mut link_profile = LinkProfile::Fast;
+    let mut link_state = AdaptiveLinkState::default();
     let mut last_link_check = Instant::now();
     let mut total = 0u64;
 
     loop {
         if adapt_client_link && last_link_check.elapsed() >= Duration::from_secs(2) {
-            link_profile = adapt_client_tcp_for_link_quality(writer_fd, link_profile);
+            adapt_client_tcp_for_link_quality(writer_fd, &mut link_state);
             last_link_check = Instant::now();
         }
         reader.readable().await?;
@@ -681,7 +701,9 @@ async fn splice_loop(
             Err(err) => return Err(err),
         };
 
-        rearm_tcp_quickack(reader_fd);
+        if buf_size == GAME_RELAY_BUFFER_SIZE || n < 4096 {
+            rearm_tcp_quickack(reader_fd);
+        }
 
         let mut remaining = n;
         while remaining > 0 {
@@ -774,7 +796,9 @@ async fn pump_tcp_fast(
             break;
         }
         #[cfg(target_os = "linux")]
-        rearm_tcp_quickack(reader.as_ref().as_raw_fd());
+        if buf_size == GAME_RELAY_BUFFER_SIZE || len < 4096 {
+            rearm_tcp_quickack(reader.as_ref().as_raw_fd());
+        }
         writer.write_all(&buf[..len]).await?;
         record_bytes(&metrics, direction, len);
         total += len as u64;
@@ -1022,59 +1046,118 @@ const WARM_POOL_MAX_PER_ADDR: usize = 2;
 /// Reactive upstream TCP pre-connect pool for interactive game backends.
 /// Eliminates the 1-RTT backend TCP 3-way handshake on active player joins
 /// without generating background traffic when the server is idle.
+struct WarmTcpPoolState {
+    idle: HashMap<SocketAddr, Vec<(TcpStream, Instant)>>,
+    in_flight: HashMap<SocketAddr, usize>,
+}
+
 struct WarmTcpPool {
-    idle: StdMutex<HashMap<SocketAddr, Vec<(TcpStream, Instant)>>>,
+    state: StdMutex<WarmTcpPoolState>,
 }
 
 impl WarmTcpPool {
     fn global() -> &'static Self {
         static POOL: OnceLock<WarmTcpPool> = OnceLock::new();
         POOL.get_or_init(|| WarmTcpPool {
-            idle: StdMutex::new(HashMap::new()),
+            state: StdMutex::new(WarmTcpPoolState {
+                idle: HashMap::new(),
+                in_flight: HashMap::new(),
+            }),
         })
     }
 
     fn take(&self, addr: SocketAddr) -> Option<TcpStream> {
         let now = Instant::now();
-        let mut guard = self.idle.lock().unwrap();
-        let list = guard.get_mut(&addr)?;
-        while let Some((stream, created_at)) = list.pop() {
+        // Pop candidates under the lock, then probe/drop outside the lock so
+        // recv(2)/close(2) syscalls never serialize other Tokio worker threads.
+        loop {
+            let candidate = {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let list = guard.idle.get_mut(&addr)?;
+                list.pop()
+            };
+            let Some((stream, created_at)) = candidate else {
+                return None;
+            };
             if now.duration_since(created_at) >= WARM_POOL_TTL {
+                drop(stream);
                 continue;
             }
-            // Verify socket is still open and has no unexpected unread bytes.
             let mut probe = [0u8; 1];
             match stream.try_read(&mut probe) {
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Some(stream),
-                _ => continue,
+                _ => {
+                    drop(stream);
+                    continue;
+                }
             }
         }
-        None
     }
 
     fn put(&self, addr: SocketAddr, stream: TcpStream) {
         let now = Instant::now();
-        let mut guard = self.idle.lock().unwrap();
-        let list = guard.entry(addr).or_default();
-        list.retain(|(_, ts)| now.duration_since(*ts) < WARM_POOL_TTL);
-        if list.len() < WARM_POOL_MAX_PER_ADDR {
-            list.push((stream, now));
+        let mut stale = Vec::new();
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let list = guard.idle.entry(addr).or_default();
+            let mut i = 0;
+            while i < list.len() {
+                if now.duration_since(list[i].1) >= WARM_POOL_TTL {
+                    stale.push(list.swap_remove(i).0);
+                } else {
+                    i += 1;
+                }
+            }
+            if list.len() < WARM_POOL_MAX_PER_ADDR {
+                list.push((stream, now));
+            } else {
+                stale.push(stream);
+            }
         }
+        drop(stale);
     }
 
     fn spawn_replenish(&self, addr: SocketAddr, connect_timeout: Duration, interactive: bool) {
-        let need_more = {
+        let mut stale = Vec::new();
+        let should_spawn = {
             let now = Instant::now();
-            let mut guard = self.idle.lock().unwrap();
-            let list = guard.entry(addr).or_default();
-            list.retain(|(_, ts)| now.duration_since(*ts) < WARM_POOL_TTL);
-            list.len() < WARM_POOL_MAX_PER_ADDR
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let in_flight = guard.in_flight.get(&addr).copied().unwrap_or(0);
+            let list = guard.idle.entry(addr).or_default();
+            let mut i = 0;
+            while i < list.len() {
+                if now.duration_since(list[i].1) >= WARM_POOL_TTL {
+                    stale.push(list.swap_remove(i).0);
+                } else {
+                    i += 1;
+                }
+            }
+            if list.len() + in_flight < WARM_POOL_MAX_PER_ADDR {
+                *guard.in_flight.entry(addr).or_insert(0) += 1;
+                true
+            } else {
+                false
+            }
         };
-        if !need_more {
+        drop(stale);
+        if !should_spawn {
             return;
         }
         tokio::spawn(async move {
-            if let Ok(Ok(tcp)) = timeout(connect_timeout, TcpStream::connect(addr)).await {
+            let connected = timeout(connect_timeout, TcpStream::connect(addr)).await;
+            {
+                let mut guard = WarmTcpPool::global()
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(count) = guard.in_flight.get_mut(&addr) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        guard.in_flight.remove(&addr);
+                    }
+                }
+            }
+            if let Ok(Ok(tcp)) = connected {
                 apply_tcp_low_latency(&tcp, interactive, "tcp target warm");
                 WarmTcpPool::global().put(addr, tcp);
             }
@@ -1371,6 +1454,7 @@ mod tests {
             let target = rule.targets_for(Protocol::Tcp)[0].clone();
             let peer = "203.0.113.1:12345".parse().unwrap();
             maybe_notify_connect(&runtime, &rule, &target, peer).await;
+            runtime.connection_ip_mapper.flush().await;
             let records = ip_tests::read_connections(&path);
             assert_eq!(records[0].ip, "203.0.113.1");
             assert_eq!(records[0].protocol, "TCP");
@@ -1486,7 +1570,10 @@ mod tests {
         let pool_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let pool_addr = pool_listener.local_addr().unwrap();
         let pool = WarmTcpPool {
-            idle: StdMutex::new(HashMap::new()),
+            state: StdMutex::new(WarmTcpPoolState {
+                idle: HashMap::new(),
+                in_flight: HashMap::new(),
+            }),
         };
         let accept_task = tokio::spawn(async move {
             let (s1, _) = pool_listener.accept().await.unwrap();

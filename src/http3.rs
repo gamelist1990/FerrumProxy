@@ -36,8 +36,8 @@ pub async fn start_http3_proxy(rule: Arc<ListenerRule>, runtime: Arc<AppRuntime>
     )
     .parse()?;
     let endpoint = quinn::Endpoint::server(resolve_quic_config(tls)?, address)?;
-    let slots = Arc::new(Semaphore::new(256));
-    let streams = Arc::new(Semaphore::new(512));
+    let slots = Arc::new(Semaphore::new(512));
+    let streams = Arc::new(Semaphore::new(1024));
     let mut stamp = certificate_stamp(Some(tls));
     let mut reload = tokio::time::interval(Duration::from_secs(60));
     tracing::info!("HTTP/3 listening on UDP {address}; HTTPS TCP retained");
@@ -45,9 +45,25 @@ pub async fn start_http3_proxy(rule: Arc<ListenerRule>, runtime: Arc<AppRuntime>
         let incoming = tokio::select! {
             incoming = endpoint.accept() => match incoming { Some(incoming) => incoming, None => break },
             _ = reload.tick() => {
-                let next = certificate_stamp(Some(tls));
-                if next.is_some() && next != stamp {
-                    match resolve_quic_config(tls) { Ok(config) => { endpoint.set_server_config(Some(config)); stamp=next; }, Err(e) => tracing::warn!("Keeping active HTTP/3 certificate: {e:#}") }
+                let tls_clone = tls.clone();
+                let prev_stamp = stamp;
+                let reload_res = tokio::task::spawn_blocking(move || {
+                    let next = certificate_stamp(Some(&tls_clone));
+                    if next.is_some() && next != prev_stamp {
+                        Some((next, resolve_quic_config(&tls_clone)))
+                    } else {
+                        None
+                    }
+                })
+                .await;
+                if let Ok(Some((next, cfg_res))) = reload_res {
+                    match cfg_res {
+                        Ok(config) => {
+                            endpoint.set_server_config(Some(config));
+                            stamp = next;
+                        }
+                        Err(e) => tracing::warn!("Keeping active HTTP/3 certificate: {e:#}"),
+                    }
                 }
                 continue;
             }
@@ -79,13 +95,16 @@ pub async fn start_http3_proxy(rule: Arc<ListenerRule>, runtime: Arc<AppRuntime>
                     .max_field_section_size(16384)
                     .build(h3_quinn::Connection::new(connection))
                     .await?;
-                let per_connection = Arc::new(Semaphore::new(16));
+                let per_connection = Arc::new(Semaphore::new(32));
                 while let Some(resolver) = h3.accept().await? {
                     let Ok(global) = streams.clone().try_acquire_owned() else {
-                        break;
+                        // Drop only this excess stream instead of tearing down the whole QUIC connection.
+                        drop(resolver);
+                        continue;
                     };
                     let Ok(local) = per_connection.clone().try_acquire_owned() else {
-                        break;
+                        drop(resolver);
+                        continue;
                     };
                     let (rule, runtime) = (rule.clone(), runtime.clone());
                     tokio::spawn(async move {
@@ -171,10 +190,11 @@ async fn forward(
         "HTTP/3 HTTPS origins not configured"
     );
     let mut socket = timeout(runtime.timeouts.connect, async {
-        let addresses: Vec<_> =
-            tokio::net::lookup_host((target.host.as_str(), target.tcp.context("origin port")?))
-                .await?
-                .collect();
+        let addresses = crate::dns_cache::resolve_all_cached(
+            target.host.as_str(),
+            target.tcp.context("origin port")?,
+        )
+        .await?;
         ensure!(
             protected
                 || !addresses
@@ -183,10 +203,10 @@ async fn forward(
             "unprotected HTTP/3 route resolved to a reserved HTTP origin"
         );
         // Connect only to the exact addresses just checked, without re-resolving.
-        Ok::<_, anyhow::Error>(TcpStream::connect(addresses.as_slice()).await?)
+        Ok::<_, anyhow::Error>(TcpStream::connect(&*addresses).await?)
     })
     .await??;
-    socket.set_nodelay(true)?;
+    crate::tcp_tuning::apply_tcp_low_latency(&socket, false, "http3 upstream");
     if send_proxy_v2 {
         let prefix = mapping_proxy_header(peer, socket.peer_addr()?)?;
         timeout(runtime.timeouts.connect, socket.write_all(&prefix)).await??;
@@ -203,7 +223,7 @@ async fn forward(
             ))
             .await?;
     }
-    let (sender, receiver) = mpsc::channel::<std::result::Result<Frame<Bytes>, std::io::Error>>(2);
+    let (sender, receiver) = mpsc::channel::<std::result::Result<Frame<Bytes>, std::io::Error>>(8);
     let body = StreamBody::new(ReceiverStream::new(receiver));
     let (mut parts, _) = request.into_parts();
     let path = parts

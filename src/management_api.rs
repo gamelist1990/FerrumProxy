@@ -78,34 +78,37 @@ async fn login(
             .push(pending.port);
     }
 
-    if runtime.use_rest_api {
-        if matched.is_empty() {
-            for webhook in &runtime.webhooks {
-                if let Err(err) = send_discord_webhook(
-                    &runtime.http_client,
-                    webhook,
-                    player_login_embed(&event.username),
-                )
-                .await
-                {
-                    warn!("failed to send login webhook: {err:#}");
-                }
-            }
-        } else {
-            for ((ip, protocol), ports) in grouped {
-                for webhook in &runtime.webhooks {
-                    if let Err(err) = send_discord_webhook(
-                        &runtime.http_client,
-                        webhook,
-                        player_join_embed(&event.username, &ip, &ports, protocol),
-                    )
-                    .await
+    if runtime.use_rest_api && !runtime.webhooks.is_empty() {
+        let http_client = runtime.http_client.clone();
+        let webhooks = runtime.webhooks.clone();
+        let username = event.username.clone();
+        let is_empty = matched.is_empty();
+        tokio::spawn(async move {
+            if is_empty {
+                for webhook in &webhooks {
+                    if let Err(err) =
+                        send_discord_webhook(&http_client, webhook, player_login_embed(&username))
+                            .await
                     {
-                        warn!("failed to send join webhook: {err:#}");
+                        warn!("failed to send login webhook: {err:#}");
+                    }
+                }
+            } else {
+                for ((ip, protocol), ports) in grouped {
+                    for webhook in &webhooks {
+                        if let Err(err) = send_discord_webhook(
+                            &http_client,
+                            webhook,
+                            player_join_embed(&username, &ip, &ports, protocol),
+                        )
+                        .await
+                        {
+                            warn!("failed to send join webhook: {err:#}");
+                        }
                     }
                 }
             }
-        }
+        });
     }
 
     Json(json!({
@@ -125,23 +128,37 @@ async fn logout(
         .register_logout(event.timestamp, &event.username)
         .await;
 
-    if runtime.use_rest_api {
-        if let Some(record) = runtime
-            .player_ip_mapper
-            .get_player_ips(&event.username)
-            .await
-        {
-            for ip_info in record.ips {
-                for webhook in &runtime.webhooks {
+    if runtime.use_rest_api && !runtime.webhooks.is_empty() {
+        let record = runtime.player_ip_mapper.get_player_ips(&event.username).await;
+        let http_client = runtime.http_client.clone();
+        let webhooks = runtime.webhooks.clone();
+        let username = event.username.clone();
+        tokio::spawn(async move {
+            if let Some(record) = record {
+                for ip_info in record.ips {
+                    for webhook in &webhooks {
+                        if let Err(err) = send_discord_webhook(
+                            &http_client,
+                            webhook,
+                            player_logout_embed(
+                                &username,
+                                Some(&ip_info.ip),
+                                None,
+                                Some(&ip_info.protocol),
+                            ),
+                        )
+                        .await
+                        {
+                            warn!("failed to send logout webhook: {err:#}");
+                        }
+                    }
+                }
+            } else {
+                for webhook in &webhooks {
                     if let Err(err) = send_discord_webhook(
-                        &runtime.http_client,
+                        &http_client,
                         webhook,
-                        player_logout_embed(
-                            &event.username,
-                            Some(&ip_info.ip),
-                            None,
-                            Some(&ip_info.protocol),
-                        ),
+                        player_logout_embed(&username, None, None, None),
                     )
                     .await
                     {
@@ -149,19 +166,7 @@ async fn logout(
                     }
                 }
             }
-        } else {
-            for webhook in &runtime.webhooks {
-                if let Err(err) = send_discord_webhook(
-                    &runtime.http_client,
-                    webhook,
-                    player_logout_embed(&event.username, None, None, None),
-                )
-                .await
-                {
-                    warn!("failed to send logout webhook: {err:#}");
-                }
-            }
-        }
+        });
     }
 
     Json(json!({
